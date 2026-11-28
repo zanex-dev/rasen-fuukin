@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rasen-fuukin"
+version = "0.5.1"
+description = "Rasen-Fuukin — Zero-dependency prospective intention, trigger-pin, and whisper-gate microkernel"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "zanex" }]
+dependencies = []
+
+[project.scripts]
+rasen = "rasen_fuukin.cli:main"
+
+[project.entry-points."rasen_fuukin.plugins"]
+builtin_probes = "rasen_fuukin.plugins.probes:create_plugin"
+pm_bench = "rasen_fuukin.plugins.pm_bench:create_plugin"
+companion = "rasen_fuukin.plugins.companion:create_plugin"
+roi_ledger = "rasen_fuukin.plugins.roi_ledger:create_plugin"
+epoch_vault = "rasen_fuukin.plugins.epoch_vault:create_plugin"
+thermal_radar = "rasen_fuukin.plugins.thermal_radar:create_plugin"
+hybrid_matcher = "rasen_fuukin.plugins.hybrid_matcher:create_plugin"
+bootstrap_importer = "rasen_fuukin.plugins.bootstrap_importer:create_plugin"
+
+[project.entry-points."shinobu.plugins"]
+rasen_fuukin = "rasen_fuukin.bridges.shinobu:create_plugin"
+
+[project.entry-points."acerola_orion.plugins"]
+rasen_fuukin = "rasen_fuukin.bridges.star_panel:create_plugin"
+
+[tool.setuptools.packages.find]
+include = ["rasen_fuukin*"]

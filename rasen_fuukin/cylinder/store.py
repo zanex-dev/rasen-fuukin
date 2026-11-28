@@ -1,0 +1,859 @@
+"""Deterministic SQLite WAL intention cylinder state machine."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any, Iterable, Mapping, Sequence
+
+from rasen_fuukin.core.contracts import (
+    INTENTION_STATUSES,
+    TriggerPin,
+    TypedIntention,
+)
+from rasen_fuukin.cylinder.matcher import (
+    pack_f32_vector,
+    prospective_score,
+    sparse_similarity,
+    tokenize_mixed,
+    unpack_f32_cosine,
+)
+from rasen_fuukin.storage import RasenSQLiteHub
+
+_ACTIVE_PIN_STATUSES: tuple[str, ...] = ("formed", "watching")
+_CANCELLABLE_STATUSES: tuple[str, ...] = ("formed", "watching", "staged")
+_TERMINAL_STATUSES: frozenset[str] = frozenset(("enacted", "self_cancelled", "expired"))
+_STATUS_SET: frozenset[str] = frozenset(INTENTION_STATUSES)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS intentions (
+    intent_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    title TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    pin_kind TEXT NOT NULL,
+    pin_target TEXT NOT NULL,
+    pin_predicate_json TEXT NOT NULL,
+    pin_not_before TEXT,
+    pin_expires_at TEXT,
+    cancel_cues_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    salience REAL NOT NULL,
+    urgency REAL NOT NULL,
+    status TEXT NOT NULL,
+    source_card_id TEXT,
+    evidence_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    embedding_blob BLOB,
+    embedding_dim INTEGER NOT NULL DEFAULT 0,
+    fire_count INTEGER NOT NULL DEFAULT 0,
+    last_fired_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_intentions_status ON intentions(status);
+CREATE INDEX IF NOT EXISTS idx_intentions_domain_status ON intentions(domain, status);
+CREATE INDEX IF NOT EXISTS idx_intentions_pin_kind_status ON intentions(pin_kind, status);
+CREATE INDEX IF NOT EXISTS idx_intentions_last_fired_at ON intentions(last_fired_at);
+CREATE INDEX IF NOT EXISTS idx_intentions_status_fire_count ON intentions(status, fire_count);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS cylinder_fts USING fts5(
+    intent_id UNINDEXED,
+    domain UNINDEXED,
+    title_tokens,
+    scope_tokens,
+    tags_tokens,
+    cancel_tokens,
+    tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS probe_snapshots (
+    probe_key TEXT PRIMARY KEY,
+    intent_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    value_digest TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transition_log (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent_id TEXT NOT NULL,
+    from_status TEXT NOT NULL,
+    to_status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    transitioned_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_transition_log_intent ON transition_log(intent_id, log_id);
+"""
+
+
+def _parse_iso(value: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("ISO timestamp must be a non-empty string")
+    normalized = value.strip()
+    if normalized.endswith("Z") or normalized.endswith("z"):
+        normalized = normalized[:-1] + "+00:00"
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _try_parse_iso(value: str) -> datetime | None:
+    try:
+        return _parse_iso(value)
+    except ValueError:
+        return None
+
+
+def _normalize_phrase(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text.strip()).lower()
+
+
+def _canonical_json_and_digest(value: Any) -> tuple[str, str]:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return encoded, digest
+
+
+def _is_strict_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
+def _strict_equals(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    return left == right
+
+
+def _tokens_str(text: str) -> str:
+    return " ".join(tokenize_mixed(text))
+
+
+class IntentionCylinder:
+    """SQLite WAL state machine for prospective intentions and deterministic trigger evaluation."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        hub: RasenSQLiteHub | None = None,
+        auto_migrate: bool = False,
+        owns_hub: bool | None = None,
+    ) -> None:
+        if hub is not None:
+            self._hub: RasenSQLiteHub = hub
+            self._owns_hub: bool = bool(owns_hub) if owns_hub is not None else False
+            self._is_memory = hub.is_memory
+            self._db_path: Path | str = hub.db_path
+        else:
+            self._hub = RasenSQLiteHub(db_path, auto_migrate=auto_migrate)
+            self._owns_hub = True if owns_hub is None else bool(owns_hub)
+            self._is_memory = self._hub.is_memory
+            self._db_path = self._hub.db_path
+
+        self._conn = self._hub.connection
+        self._hub.executescript(_SCHEMA_SQL)
+
+    @property
+    def hub(self) -> RasenSQLiteHub:
+        return self._hub
+
+    def close(self) -> None:
+        if getattr(self, "_owns_hub", False) and getattr(self, "_hub", None) is not None:
+            self._hub.checkpoint_and_close()
+        self._conn = None  # type: ignore[assignment]
+
+    def __enter__(self) -> IntentionCylinder:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _row_to_intention(self, row: sqlite3.Row) -> TypedIntention:
+        pin = TriggerPin(
+            kind=row["pin_kind"],
+            target=row["pin_target"],
+            predicate=json.loads(row["pin_predicate_json"]),
+            not_before=row["pin_not_before"],
+            expires_at=row["pin_expires_at"],
+        )
+        return TypedIntention(
+            intent_id=row["intent_id"],
+            domain=row["domain"],
+            title=row["title"],
+            scope=row["scope"],
+            pin=pin,
+            cancel_cues=tuple(json.loads(row["cancel_cues_json"])),
+            tags=tuple(json.loads(row["tags_json"])),
+            salience=float(row["salience"]),
+            urgency=float(row["urgency"]),
+            status=row["status"],
+            source_card_id=row["source_card_id"],
+            evidence_note=row["evidence_note"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _log_transition(
+        self,
+        intent_id: str,
+        from_status: str,
+        to_status: str,
+        reason: str,
+        transitioned_at: str,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        detail_json = json.dumps(dict(detail or {}), ensure_ascii=False, sort_keys=True)
+        self._conn.execute(
+            """
+            INSERT INTO transition_log (
+                intent_id, from_status, to_status, reason, detail_json, transitioned_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (intent_id, from_status, to_status, reason, detail_json, transitioned_at),
+        )
+
+    def _sync_fts(self, intent: TypedIntention) -> None:
+        self._conn.execute("DELETE FROM cylinder_fts WHERE intent_id = ?", (intent.intent_id,))
+        self._conn.execute(
+            """
+            INSERT INTO cylinder_fts (
+                intent_id, domain, title_tokens, scope_tokens, tags_tokens, cancel_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                intent.intent_id,
+                intent.domain,
+                _tokens_str(intent.title),
+                _tokens_str(intent.scope),
+                _tokens_str(" ".join(intent.tags)),
+                _tokens_str(" ".join(intent.cancel_cues)),
+            ),
+        )
+
+    def upsert(
+        self,
+        intent: TypedIntention,
+        embedding: Sequence[float] | None = None,
+    ) -> TypedIntention:
+        if not isinstance(intent, TypedIntention):
+            raise TypeError("intent must be a TypedIntention instance")
+
+        pin_predicate_json = json.dumps(intent.pin.predicate, ensure_ascii=False, sort_keys=True)
+        cancel_cues_json = json.dumps(list(intent.cancel_cues), ensure_ascii=False)
+        tags_json = json.dumps(list(intent.tags), ensure_ascii=False)
+
+        with self._hub.transaction():
+            existing = self._conn.execute(
+                "SELECT status, embedding_blob, embedding_dim FROM intentions WHERE intent_id = ?",
+                (intent.intent_id,),
+            ).fetchone()
+
+            if embedding is not None:
+                blob = pack_f32_vector(embedding)
+                embedding_blob: bytes | None = blob if blob else None
+                embedding_dim = len(blob) // 4
+            elif existing is not None:
+                embedding_blob = existing["embedding_blob"]
+                embedding_dim = int(existing["embedding_dim"])
+            else:
+                embedding_blob = None
+                embedding_dim = 0
+
+            self._conn.execute(
+                """
+                INSERT INTO intentions (
+                    intent_id, domain, title, scope,
+                    pin_kind, pin_target, pin_predicate_json, pin_not_before, pin_expires_at,
+                    cancel_cues_json, tags_json, salience, urgency, status,
+                    source_card_id, evidence_note, created_at, updated_at,
+                    embedding_blob, embedding_dim
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(intent_id) DO UPDATE SET
+                    domain = excluded.domain,
+                    title = excluded.title,
+                    scope = excluded.scope,
+                    pin_kind = excluded.pin_kind,
+                    pin_target = excluded.pin_target,
+                    pin_predicate_json = excluded.pin_predicate_json,
+                    pin_not_before = excluded.pin_not_before,
+                    pin_expires_at = excluded.pin_expires_at,
+                    cancel_cues_json = excluded.cancel_cues_json,
+                    tags_json = excluded.tags_json,
+                    salience = excluded.salience,
+                    urgency = excluded.urgency,
+                    status = excluded.status,
+                    source_card_id = excluded.source_card_id,
+                    evidence_note = excluded.evidence_note,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    embedding_blob = excluded.embedding_blob,
+                    embedding_dim = excluded.embedding_dim
+                """,
+                (
+                    intent.intent_id,
+                    intent.domain,
+                    intent.title,
+                    intent.scope,
+                    intent.pin.kind,
+                    intent.pin.target,
+                    pin_predicate_json,
+                    intent.pin.not_before,
+                    intent.pin.expires_at,
+                    cancel_cues_json,
+                    tags_json,
+                    intent.salience,
+                    intent.urgency,
+                    intent.status,
+                    intent.source_card_id,
+                    intent.evidence_note,
+                    intent.created_at,
+                    intent.updated_at,
+                    embedding_blob,
+                    embedding_dim,
+                ),
+            )
+            self._sync_fts(intent)
+            ts = intent.updated_at or intent.created_at
+            if existing is None:
+                self._log_transition(
+                    intent.intent_id,
+                    "",
+                    intent.status,
+                    "created",
+                    ts,
+                )
+            elif existing["status"] != intent.status:
+                self._log_transition(
+                    intent.intent_id,
+                    existing["status"],
+                    intent.status,
+                    "upsert_status_change",
+                    ts,
+                )
+
+        stored = self.get(intent.intent_id)
+        assert stored is not None
+        return stored
+
+    def get(self, intent_id: str) -> TypedIntention | None:
+        with self._hub.locked():
+            row = self._conn.execute(
+                "SELECT * FROM intentions WHERE intent_id = ?",
+                (intent_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_intention(row)
+
+    def get_fire_stats(self, intent_id: str) -> dict[str, Any]:
+        """Return ``fire_count`` and ``last_fired_at`` metadata for an intention."""
+        with self._hub.locked():
+            row = self._conn.execute(
+                "SELECT fire_count, last_fired_at FROM intentions WHERE intent_id = ?",
+                (intent_id,),
+            ).fetchone()
+        if row is None:
+            return {"fire_count": 0, "last_fired_at": ""}
+        return {
+            "fire_count": int(row["fire_count"] or 0),
+            "last_fired_at": str(row["last_fired_at"] or ""),
+        }
+
+    def list_intentions(
+        self,
+        *,
+        status: str | Sequence[str] | None = None,
+        domain: str | None = None,
+    ) -> list[TypedIntention]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if isinstance(status, str):
+                clauses.append("status = ?")
+                params.append(status)
+            else:
+                statuses = list(status)
+                if not statuses:
+                    return []
+                placeholders = ",".join("?" for _ in statuses)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(statuses)
+        if domain is not None:
+            clauses.append("domain = ?")
+            params.append(domain)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._hub.locked():
+            rows = self._conn.execute(
+                f"SELECT * FROM intentions {where} ORDER BY urgency DESC, salience DESC, created_at ASC, intent_id ASC",
+                params,
+            ).fetchall()
+        return [self._row_to_intention(row) for row in rows]
+
+    def get_transitions(self, intent_id: str) -> list[dict[str, Any]]:
+        with self._hub.locked():
+            rows = self._conn.execute(
+                "SELECT * FROM transition_log WHERE intent_id = ? ORDER BY log_id ASC",
+                (intent_id,),
+            ).fetchall()
+        return [
+            {
+                "log_id": int(row["log_id"]),
+                "intent_id": row["intent_id"],
+                "from_status": row["from_status"],
+                "to_status": row["to_status"],
+                "reason": row["reason"],
+                "detail": json.loads(row["detail_json"]),
+                "transitioned_at": row["transitioned_at"],
+            }
+            for row in rows
+        ]
+
+    def record_probe_snapshot(
+        self,
+        target: str,
+        value: Any,
+        observed_at: str,
+        *,
+        intent_id: str = "",
+    ) -> None:
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("target must be a non-empty string")
+        _parse_iso(observed_at)
+        value_json, value_digest = _canonical_json_and_digest(value)
+        probe_key = f"{intent_id}::{target}" if intent_id else target
+        with self._hub.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO probe_snapshots (
+                    probe_key, intent_id, target, value_json, value_digest, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(probe_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    value_digest = excluded.value_digest,
+                    observed_at = excluded.observed_at
+                """,
+                (probe_key, intent_id, target, value_json, value_digest, observed_at),
+            )
+
+    def transition(
+        self,
+        intent_id: str,
+        to_status: str,
+        reason: str,
+        now_iso: str,
+        *,
+        evidence_note: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> TypedIntention:
+        if to_status not in _STATUS_SET:
+            raise ValueError(f"Invalid target status: {to_status!r}")
+        _parse_iso(now_iso)
+        if to_status == "enacted":
+            if evidence_note is None or not isinstance(evidence_note, str) or not evidence_note.strip():
+                raise ValueError("evidence_note must be a non-empty string when marking enacted")
+
+        with self._hub.transaction():
+            row = self._conn.execute(
+                "SELECT * FROM intentions WHERE intent_id = ?",
+                (intent_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown intent_id: {intent_id}")
+
+            old_status = row["status"]
+            if old_status in _TERMINAL_STATUSES:
+                raise ValueError(f"Cannot transition terminal intention {intent_id} ({old_status}) -> {to_status}")
+
+            new_evidence = row["evidence_note"] if evidence_note is None else evidence_note.strip()
+            if to_status == "staged":
+                self._conn.execute(
+                    """
+                    UPDATE intentions
+                    SET status = ?, evidence_note = ?, updated_at = ?,
+                        fire_count = fire_count + 1, last_fired_at = ?
+                    WHERE intent_id = ?
+                    """,
+                    (to_status, new_evidence, now_iso, now_iso, intent_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE intentions
+                    SET status = ?, evidence_note = ?, updated_at = ?
+                    WHERE intent_id = ?
+                    """,
+                    (to_status, new_evidence, now_iso, intent_id),
+                )
+            self._log_transition(
+                intent_id,
+                old_status,
+                to_status,
+                reason,
+                now_iso,
+                detail=detail,
+            )
+
+        updated = self.get(intent_id)
+        assert updated is not None
+        return updated
+
+    def _eval_time_window(self, pin: TriggerPin, now_dt: datetime) -> bool:
+        pred = pin.predicate
+        start_raw = pred.get("start") or pred.get("after") or pred.get("at") or pred.get("due_at")
+        end_raw = pred.get("end") or pred.get("before")
+
+        has_bound = False
+        if start_raw is not None:
+            has_bound = True
+            if now_dt < _parse_iso(str(start_raw)):
+                return False
+        if end_raw is not None:
+            has_bound = True
+            if now_dt > _parse_iso(str(end_raw)):
+                return False
+        if has_bound:
+            return True
+
+        if pin.not_before is not None:
+            return now_dt >= _parse_iso(pin.not_before)
+
+        target_dt = _try_parse_iso(pin.target)
+        if target_dt is not None:
+            return now_dt >= target_dt
+        return False
+
+    def _eval_event_cue(self, pin: TriggerPin, events: Sequence[str]) -> bool:
+        if not events:
+            return False
+        normalized_events = [_normalize_phrase(e) for e in events if isinstance(e, str) and e.strip()]
+        if not normalized_events:
+            return False
+        event_set = set(normalized_events)
+
+        pred = pin.predicate
+        if "all_of" in pred:
+            required = [_normalize_phrase(str(item)) for item in pred["all_of"]]
+            return bool(required) and all(req in event_set for req in required)
+
+        if "any_of" in pred or "keywords" in pred:
+            raw_items = pred.get("any_of", pred.get("keywords", ()))
+            needles = [_normalize_phrase(str(item)) for item in raw_items if str(item).strip()]
+            mode = str(pred.get("match", pred.get("mode", "contains"))).lower()
+            if mode == "exact":
+                return any(needle in event_set for needle in needles)
+            return any(needle in ev for needle in needles for ev in normalized_events)
+
+        target_norm = _normalize_phrase(str(pred.get("event", pin.target)))
+        mode = str(pred.get("match", pred.get("mode", "exact"))).lower()
+        if mode == "exact":
+            return target_norm in event_set
+        if mode == "prefix":
+            return any(ev.startswith(target_norm) for ev in normalized_events)
+        if mode in ("contains", "substring"):
+            return any(target_norm in ev for ev in normalized_events)
+        raise ValueError(f"Unsupported event_cue match mode: {mode!r}")
+
+    def _eval_state_delta(
+        self,
+        intent_id: str,
+        pin: TriggerPin,
+        state_map: Mapping[str, Any] | None,
+        now_iso: str,
+    ) -> bool:
+        if state_map is None or pin.target not in state_map:
+            return False
+
+        current_val = state_map[pin.target]
+        value_json, current_digest = _canonical_json_and_digest(current_val)
+        scoped_key = f"{intent_id}::{pin.target}"
+
+        prev_row = self._conn.execute(
+            "SELECT value_digest FROM probe_snapshots WHERE probe_key = ?",
+            (scoped_key,),
+        ).fetchone()
+        if prev_row is None:
+            prev_row = self._conn.execute(
+                "SELECT value_digest FROM probe_snapshots WHERE probe_key = ?",
+                (pin.target,),
+            ).fetchone()
+        prev_digest: str | None = prev_row["value_digest"] if prev_row is not None else None
+
+        pred = pin.predicate
+        checks: list[bool] = []
+
+        if "op" in pred:
+            op = str(pred["op"]).lower()
+            expected = pred.get("value", pred.get("threshold"))
+            checks.append(self._eval_state_op(op, current_val, expected, current_digest, prev_digest, pred))
+        else:
+            has_explicit_cond = False
+            for key in ("equals", "eq", "not_equals", "ne", "gt", "gte", "lt", "lte", "contains"):
+                if key in pred:
+                    has_explicit_cond = True
+                    checks.append(
+                        self._eval_state_op(key, current_val, pred[key], current_digest, prev_digest, pred)
+                    )
+            if "changed" in pred:
+                has_explicit_cond = True
+                want_changed = bool(pred["changed"])
+                did_change = self._eval_state_op("changed", current_val, None, current_digest, prev_digest, pred)
+                checks.append(did_change if want_changed else (prev_digest is not None and not did_change))
+            if not has_explicit_cond:
+                checks.append(self._eval_state_op("changed", current_val, None, current_digest, prev_digest, pred))
+
+        self._conn.execute(
+            """
+            INSERT INTO probe_snapshots (
+                probe_key, intent_id, target, value_json, value_digest, observed_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(probe_key) DO UPDATE SET
+                value_json = excluded.value_json,
+                value_digest = excluded.value_digest,
+                observed_at = excluded.observed_at
+            """,
+            (scoped_key, intent_id, pin.target, value_json, current_digest, now_iso),
+        )
+        return bool(checks) and all(checks)
+
+    def _eval_state_op(
+        self,
+        op: str,
+        current_val: Any,
+        expected: Any,
+        current_digest: str,
+        prev_digest: str | None,
+        pred: Mapping[str, Any],
+    ) -> bool:
+        if op in ("equals", "eq"):
+            return _strict_equals(current_val, expected)
+        if op in ("not_equals", "ne"):
+            return not _strict_equals(current_val, expected)
+        if op == "gt":
+            return _is_strict_number(current_val) and _is_strict_number(expected) and current_val > expected
+        if op == "gte":
+            return _is_strict_number(current_val) and _is_strict_number(expected) and current_val >= expected
+        if op == "lt":
+            return _is_strict_number(current_val) and _is_strict_number(expected) and current_val < expected
+        if op == "lte":
+            return _is_strict_number(current_val) and _is_strict_number(expected) and current_val <= expected
+        if op == "contains":
+            if isinstance(current_val, str) and isinstance(expected, str):
+                return expected in current_val
+            if isinstance(current_val, (list, tuple, set, dict)):
+                return expected in current_val
+            return False
+        if op == "changed":
+            if prev_digest is not None:
+                return current_digest != prev_digest
+            if "baseline" in pred:
+                _, baseline_digest = _canonical_json_and_digest(pred["baseline"])
+                return current_digest != baseline_digest
+            return bool(pred.get("trigger_on_first", False))
+        raise ValueError(f"Unsupported state_delta operator: {op!r}")
+
+    def evaluate_due_pins(
+        self,
+        now_iso: str,
+        *,
+        events: Sequence[str] = (),
+        state_map: Mapping[str, Any] | None = None,
+        probe_targets: Iterable[str] = (),
+    ) -> list[TypedIntention]:
+        now_dt = _parse_iso(now_iso)
+        probe_target_set = frozenset(probe_targets)
+        due_intentions: list[TypedIntention] = []
+        with self._hub.transaction():
+            rows = self._conn.execute(
+                """
+                SELECT * FROM intentions
+                WHERE status IN ('formed', 'watching')
+                ORDER BY urgency DESC, salience DESC, created_at ASC, intent_id ASC
+                """
+            ).fetchall()
+
+            for row in rows:
+                intent = self._row_to_intention(row)
+                pin = intent.pin
+
+                if pin.expires_at is not None and now_dt >= _parse_iso(pin.expires_at):
+                    self._conn.execute(
+                        "UPDATE intentions SET status = 'expired', updated_at = ? WHERE intent_id = ?",
+                        (now_iso, intent.intent_id),
+                    )
+                    self._log_transition(
+                        intent.intent_id,
+                        intent.status,
+                        "expired",
+                        "pin_expired",
+                        now_iso,
+                        detail={"expires_at": pin.expires_at},
+                    )
+                    continue
+
+                if pin.not_before is not None and now_dt < _parse_iso(pin.not_before):
+                    continue
+
+                matched = False
+                if pin.kind == "time_window":
+                    matched = self._eval_time_window(pin, now_dt)
+                elif pin.kind == "event_cue":
+                    matched = self._eval_event_cue(pin, events)
+                elif pin.kind == "state_delta":
+                    if (
+                        (state_map is None or pin.target not in state_map)
+                        and pin.target in probe_target_set
+                    ):
+                        matched = True
+                    else:
+                        matched = self._eval_state_delta(intent.intent_id, pin, state_map, now_iso)
+
+                if matched:
+                    due_intentions.append(intent)
+
+        return due_intentions
+
+    def scan_self_cancellations(self, text: str, now_iso: str) -> list[TypedIntention]:
+        _parse_iso(now_iso)
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        normalized_text = _normalize_phrase(text)
+        if not normalized_text:
+            return []
+
+        placeholders = ",".join("?" for _ in _CANCELLABLE_STATUSES)
+        cancelled_ids: list[str] = []
+        with self._hub.transaction():
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM intentions
+                WHERE status IN ({placeholders})
+                ORDER BY urgency DESC, salience DESC, created_at ASC, intent_id ASC
+                """,
+                _CANCELLABLE_STATUSES,
+            ).fetchall()
+
+            for row in rows:
+                intent = self._row_to_intention(row)
+                matched_cue: str | None = None
+                for cue in intent.cancel_cues:
+                    cue_norm = _normalize_phrase(cue)
+                    if cue_norm and cue_norm in normalized_text:
+                        matched_cue = cue
+                        break
+                if matched_cue is None:
+                    continue
+
+                self._conn.execute(
+                    "UPDATE intentions SET status = 'self_cancelled', updated_at = ? WHERE intent_id = ?",
+                    (now_iso, intent.intent_id),
+                )
+                self._log_transition(
+                    intent.intent_id,
+                    intent.status,
+                    "self_cancelled",
+                    "cancel_cue_matched",
+                    now_iso,
+                    detail={"matched_cue": matched_cue},
+                )
+                cancelled_ids.append(intent.intent_id)
+
+        result: list[TypedIntention] = []
+        for intent_id in cancelled_ids:
+            updated = self.get(intent_id)
+            if updated is not None:
+                result.append(updated)
+        return result
+
+    def mark_enacted(self, intent_id: str, evidence_note: str, now_iso: str) -> TypedIntention:
+        if not isinstance(intent_id, str) or not intent_id.strip():
+            raise ValueError("intent_id must be a non-empty string")
+        if not isinstance(evidence_note, str) or not evidence_note.strip():
+            raise ValueError("evidence_note must be a non-empty string")
+        return self.transition(
+            intent_id,
+            "enacted",
+            "enacted_with_evidence",
+            now_iso,
+            evidence_note=evidence_note.strip(),
+            detail={"evidence_note": evidence_note.strip()},
+        )
+
+    def search_fts(self, query: str, *, limit: int = 10) -> list[str]:
+        tokens = list(dict.fromkeys(tokenize_mixed(query)))
+        if not tokens or limit <= 0:
+            return []
+        fts_query = " OR ".join(f'"{tok}"' for tok in tokens)
+        with self._hub.locked():
+            rows = self._conn.execute(
+                """
+                SELECT intent_id
+                FROM cylinder_fts
+                WHERE cylinder_fts MATCH ?
+                ORDER BY bm25(cylinder_fts)
+                LIMIT ?
+                """,
+                (fts_query, int(limit)),
+            ).fetchall()
+        return [str(row["intent_id"]) for row in rows]
+
+    def match_intentions(
+        self,
+        query: str,
+        *,
+        query_embedding: Sequence[float] | None = None,
+        statuses: Sequence[str] = _CANCELLABLE_STATUSES,
+        top_k: int = 10,
+        salience_weight: float = 0.5,
+        dense_weight: float = 0.5,
+    ) -> list[tuple[TypedIntention, float]]:
+        if not statuses or top_k <= 0:
+            return []
+
+        q_blob = pack_f32_vector(query_embedding) if query_embedding is not None else b""
+        q_dim = len(q_blob) // 4
+        has_text = bool(query and query.strip())
+
+        placeholders = ",".join("?" for _ in statuses)
+        with self._hub.locked():
+            rows = self._conn.execute(
+                f"SELECT * FROM intentions WHERE status IN ({placeholders})",
+                tuple(statuses),
+            ).fetchall()
+
+        scored: list[tuple[TypedIntention, float]] = []
+        for row in rows:
+            intent = self._row_to_intention(row)
+            doc_text = f"{intent.title} {intent.scope} {' '.join(intent.tags)}"
+            s_sparse = sparse_similarity(query, doc_text) if has_text else 0.0
+
+            row_blob = row["embedding_blob"]
+            row_dim = int(row["embedding_dim"])
+            if q_blob and row_blob and row_dim == q_dim:
+                s_dense = unpack_f32_cosine(q_blob, row_blob)
+                if has_text:
+                    sim = (1.0 - dense_weight) * s_sparse + dense_weight * s_dense
+                else:
+                    sim = s_dense
+            else:
+                sim = s_sparse
+
+            score = prospective_score(sim, intent.salience, weight=salience_weight)
+            if score > 0.0:
+                scored.append((intent, score))
+
+        scored.sort(key=lambda item: (-item[1], -item[0].urgency, item[0].intent_id))
+        return scored[:top_k]
+
+
+__all__ = ["IntentionCylinder"]
