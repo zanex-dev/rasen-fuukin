@@ -248,6 +248,13 @@ def _is_symlink_or_reparse_point(path: Path) -> bool:
     return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _is_posix_system_root_alias(node: Path) -> bool:
+    """Allow standard OS root symlinks such as macOS ``/var -> private/var`` and ``/tmp -> private/tmp``."""
+    if os.name == "nt":
+        return False
+    return node.parent == Path("/") and node.name in {"var", "tmp", "etc"}
+
+
 def _reject_symlink_or_reparse_ancestors(path: Path, *, probe_name: str) -> Path:
     """Reject ``path`` if it or any ancestor component is a symlink or reparse point."""
     expanded = path.expanduser()
@@ -255,6 +262,8 @@ def _reject_symlink_or_reparse_ancestors(path: Path, *, probe_name: str) -> Path
         expanded if expanded.is_absolute() else Path(os.path.abspath(str(expanded)))
     )
     for node in (candidate, *candidate.parents):
+        if node != candidate and _is_posix_system_root_alias(node):
+            continue
         if _is_symlink_or_reparse_point(node):
             raise PermissionError(
                 f"{probe_name} refuses symlink or reparse point: {node}"

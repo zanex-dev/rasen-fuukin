@@ -9,7 +9,10 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None  # type: ignore[assignment]
 import unittest
 
 import rasen_fuukin
@@ -74,14 +77,19 @@ class TestV050TrueWiringGate(unittest.TestCase):
         self.assertEqual(ENGINE_VERSION, "0.6.0")
         self.assertEqual(SERVER_VERSION, "0.6.0")
 
-        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        project = pyproject["project"]
-        self.assertEqual(project["version"], "0.6.0")
-        self.assertEqual(project["dependencies"], [])
-        self.assertEqual(
-            set(project["entry-points"]["rasen_fuukin.plugins"].keys()),
-            EXPECTED_8_PLUGINS,
-        )
+        pyproject_raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            pyproject = tomllib.loads(pyproject_raw)
+            project = pyproject["project"]
+            self.assertEqual(project["version"], "0.6.0")
+            self.assertEqual(project["dependencies"], [])
+            self.assertEqual(
+                set(project["entry-points"]["rasen_fuukin.plugins"].keys()),
+                EXPECTED_8_PLUGINS,
+            )
+        else:
+            self.assertIn('version = "0.6.0"', pyproject_raw)
+            self.assertIn("dependencies = []", pyproject_raw)
         self.assertEqual(set(BUILTIN_PLUGIN_FACTORIES.keys()), EXPECTED_8_PLUGINS)
 
         # Clean-room public launch check: no embedded bitmap data URIs outside _versions and no broken banner.svg link

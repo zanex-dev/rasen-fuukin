@@ -115,6 +115,7 @@ def _patch_win32_dlls(user32: _FakeUser32, kernel32: _FakeKernel32, shell32: _Fa
     return mock.patch("rasen_fuukin.bridges.win_tray.ctypes.WinDLL", side_effect=_fake_windll)
 
 
+@unittest.skipUnless(sys.platform == "win32", "Win32 tray internals require Windows ctypes.wintypes")
 class TestWinTrayRound5Fixes(unittest.TestCase):
     def test_register_class_fatal_error_aborts_immediately_without_create_window(self) -> None:
         user32 = _FakeUser32(register_result=0, register_last_error=5, create_hwnd=0x1234)

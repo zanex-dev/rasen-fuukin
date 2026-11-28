@@ -8,7 +8,10 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None  # type: ignore[assignment]
 import unittest
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -69,9 +72,14 @@ class TestV030FusionGate(unittest.TestCase):
         self.assertEqual(rasen_fuukin.__version__, "0.6.0")
         self.assertEqual(ENGINE_VERSION, "0.6.0")
         root = Path(__file__).resolve().parent.parent
-        pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["version"], "0.6.0")
-        self.assertEqual(pyproject["project"]["dependencies"], [])
+        pyproject_raw = (root / "pyproject.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            pyproject = tomllib.loads(pyproject_raw)
+            self.assertEqual(pyproject["project"]["version"], "0.6.0")
+            self.assertEqual(pyproject["project"]["dependencies"], [])
+        else:
+            self.assertIn('version = "0.6.0"', pyproject_raw)
+            self.assertIn("dependencies = []", pyproject_raw)
 
         for sym in (
             FlowPresenceTracker,

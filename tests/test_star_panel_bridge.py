@@ -345,7 +345,7 @@ class TestStarPanelBridge(unittest.TestCase):
                 self.assertIsInstance(plugin, StarPanelBridgePlugin)
                 snap = plugin.collect_deck_snapshot()
                 self.assertEqual(snap["intentions"]["total"], 0)
-                self.assertEqual(Path(snap["home"]), Path(td))
+                self.assertEqual(Path(snap["home"]).resolve(), Path(td).resolve())
             finally:
                 plugin.close()
 

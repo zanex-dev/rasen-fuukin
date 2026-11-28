@@ -8,7 +8,10 @@ import math
 import os
 from pathlib import Path
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None  # type: ignore[assignment]
 import unittest
 from unittest import mock
 
@@ -500,13 +503,19 @@ class TestRasenKernel(unittest.TestCase):
 
     def test_packaging_and_license_metadata(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["dependencies"], [])
-        self.assertEqual(pyproject["project"]["scripts"]["rasen"], "rasen_fuukin.cli:main")
-        self.assertEqual(
-            pyproject["project"]["entry-points"]["shinobu.plugins"]["rasen_fuukin"],
-            "rasen_fuukin.bridges.shinobu:create_plugin",
-        )
+        pyproject_raw = (root / "pyproject.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            pyproject = tomllib.loads(pyproject_raw)
+            self.assertEqual(pyproject["project"]["dependencies"], [])
+            self.assertEqual(pyproject["project"]["scripts"]["rasen"], "rasen_fuukin.cli:main")
+            self.assertEqual(
+                pyproject["project"]["entry-points"]["shinobu.plugins"]["rasen_fuukin"],
+                "rasen_fuukin.bridges.shinobu:create_plugin",
+            )
+        else:
+            self.assertIn("dependencies = []", pyproject_raw)
+            self.assertIn('rasen = "rasen_fuukin.cli:main"', pyproject_raw)
+            self.assertIn('rasen_fuukin = "rasen_fuukin.bridges.shinobu:create_plugin"', pyproject_raw)
         license_text = (root / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("PolyForm Noncommercial License 1.0.0", license_text)
 
