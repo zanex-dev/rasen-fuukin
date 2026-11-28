@@ -66,11 +66,11 @@ def _http_json(
 
 class TestV030FusionGate(unittest.TestCase):
     def test_v030_version_and_unified_exports(self) -> None:
-        self.assertEqual(rasen_fuukin.__version__, "0.5.1")
-        self.assertEqual(ENGINE_VERSION, "0.5.1")
+        self.assertEqual(rasen_fuukin.__version__, "0.6.0")
+        self.assertEqual(ENGINE_VERSION, "0.6.0")
         root = Path(__file__).resolve().parent.parent
         pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["version"], "0.5.1")
+        self.assertEqual(pyproject["project"]["version"], "0.6.0")
         self.assertEqual(pyproject["project"]["dependencies"], [])
 
         for sym in (
@@ -440,7 +440,7 @@ class TestV030FusionGate(unittest.TestCase):
             rc, out, err = _run_cli([*base_flags, "status"])
             self.assertEqual(rc, 0, err)
             st = json.loads(out)
-            self.assertEqual(st["version"], "0.5.1")
+            self.assertEqual(st["version"], "0.6.0")
             self.assertTrue(st["seals"]["ok"])
 
             # 3. vault set-secret / get-secret / list-keys / verify-seals / export / import

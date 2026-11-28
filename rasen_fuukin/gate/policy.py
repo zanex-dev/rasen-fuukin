@@ -600,6 +600,50 @@ class VoICalibrationGate:
             )
         return new_threshold
 
+    def commit_interruption(
+        self,
+        intent: TypedIntention,
+        decision: GateDecision,
+        *,
+        now_iso: str,
+        user_state: str = "normal",
+    ) -> bool:
+        """Atomically consume 1 unit of sliding 24h interruption budget.
+
+        Returns True if the interruption was recorded, or False when budget is exhausted.
+        """
+        if not isinstance(intent, TypedIntention):
+            raise TypeError("intent must be a TypedIntention instance")
+        if not isinstance(decision, GateDecision):
+            raise TypeError("decision must be a GateDecision instance")
+        validated_state = _validate_user_state(user_state)
+        now_ts = _parse_iso_to_epoch(now_iso, "now_iso")
+        with self._acquire(write=True) as conn:
+            used = self._used_budget_with_conn(conn, now_ts)
+            remaining = max(0, self._max_daily_budget - used)
+            if remaining <= 0:
+                return False
+            conn.execute(
+                """
+                INSERT INTO interruption_log (
+                    intent_id, domain, user_state, net_voi,
+                    interruption_cost, threshold, cost_units, created_at, created_ts
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    intent.intent_id,
+                    intent.domain,
+                    validated_state,
+                    decision.net_voi,
+                    decision.interruption_cost,
+                    decision.threshold,
+                    now_iso,
+                    now_ts,
+                ),
+            )
+            return True
+
     def evaluate(
         self,
         intent: TypedIntention,
@@ -607,6 +651,7 @@ class VoICalibrationGate:
         *,
         now_iso: str,
         user_state: str = "normal",
+        commit_budget: bool = True,
     ) -> GateDecision:
         if not isinstance(intent, TypedIntention):
             raise TypeError("intent must be a TypedIntention instance")
@@ -652,29 +697,30 @@ class VoICalibrationGate:
         )
         budget_exhausted = False
         if can_break_seal:
-            with self._acquire(write=True) as conn:
+            with self._acquire(write=commit_budget) as conn:
                 used = self._used_budget_with_conn(conn, now_ts)
                 remaining = max(0, self._max_daily_budget - used)
                 if remaining > 0:
-                    conn.execute(
-                        """
-                        INSERT INTO interruption_log (
-                            intent_id, domain, user_state, net_voi,
-                            interruption_cost, threshold, cost_units, created_at, created_ts
+                    if commit_budget:
+                        conn.execute(
+                            """
+                            INSERT INTO interruption_log (
+                                intent_id, domain, user_state, net_voi,
+                                interruption_cost, threshold, cost_units, created_at, created_ts
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                            """,
+                            (
+                                intent.intent_id,
+                                intent.domain,
+                                validated_state,
+                                net_voi,
+                                interruption_cost,
+                                threshold,
+                                now_iso,
+                                now_ts,
+                            ),
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-                        """,
-                        (
-                            intent.intent_id,
-                            intent.domain,
-                            validated_state,
-                            net_voi,
-                            interruption_cost,
-                            threshold,
-                            now_iso,
-                            now_ts,
-                        ),
-                    )
                     return GateDecision(
                         outcome="break_seal",
                         net_voi=net_voi,

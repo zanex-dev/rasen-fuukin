@@ -61,7 +61,7 @@ class TestContracts(unittest.TestCase):
             PROVIDER_KINDS,
             ("matcher", "card_bridge", "stager", "compiler_runner"),
         )
-        self.assertEqual(rasen_fuukin.__version__, "0.5.1")
+        self.assertEqual(rasen_fuukin.__version__, "0.6.0")
 
     def test_all_contracts_frozen_slots_and_json_roundtrip(self) -> None:
         raw_pred = {"branch": "main", "min_commits": 1}

@@ -445,6 +445,11 @@ class EpochColdVault:
                     else None
                 )
                 emb_dim = int(row["embedding_dim"] or 0)
+                row_keys = set(row.keys())
+                fire_count = int(row["fire_count"] or 0) if "fire_count" in row_keys else 0
+                last_fired_at = (
+                    str(row["last_fired_at"] or "") if "last_fired_at" in row_keys else ""
+                )
 
                 transitions: list[dict[str, Any]] = []
                 if has_transitions:
@@ -478,6 +483,8 @@ class EpochColdVault:
                         "intention": intention_dict,
                         "embedding_b64": emb_b64,
                         "embedding_dim": emb_dim,
+                        "fire_count": fire_count,
+                        "last_fired_at": last_fired_at,
                         "transition_logs": transitions,
                         "probe_snapshots": probes,
                         "payload_sha256": payload_sha256,
@@ -896,14 +903,19 @@ class EpochColdVault:
 
                 hot_conn.execute("BEGIN IMMEDIATE;")
                 try:
-                    for intent_id in intent_ids:
+                    for rec in intent_records:
+                        intent_id = str(rec["intent_id"])
+                        intent_obj = rec["intention"]
+                        expected_status = str(intent_obj["status"])
+                        expected_updated_at = str(intent_obj.get("updated_at") or "")
                         cur = hot_conn.execute(
                             """
                             DELETE FROM intentions
                             WHERE intent_id = ?
-                              AND status IN ('enacted', 'self_cancelled', 'expired')
+                              AND status = ?
+                              AND COALESCE(updated_at, '') = ?
                             """,
-                            (intent_id,),
+                            (intent_id, expected_status, expected_updated_at),
                         )
                         if cur.rowcount > 0:
                             removed_intentions += cur.rowcount
@@ -932,9 +944,27 @@ class EpochColdVault:
                         tbl = _validate_sql_ident(rec["table_name"])
                         pk_col = _validate_sql_ident(rec["pk_column"])
                         if _table_exists(hot_conn, tbl):
+                            row_map = rec["row"]
+                            where_clauses = [f'"{pk_col}" = ?']
+                            params: list[Any] = [_decode_sql_value(row_map[pk_col])]
+                            for guard_col in (
+                                "status",
+                                "updated_at",
+                                "consumed_at",
+                                "consumed",
+                                "is_consumed",
+                            ):
+                                if guard_col in row_map and guard_col != pk_col:
+                                    safe_col = _validate_sql_ident(guard_col)
+                                    val = _decode_sql_value(row_map[guard_col])
+                                    if val is None:
+                                        where_clauses.append(f'"{safe_col}" IS NULL')
+                                    else:
+                                        where_clauses.append(f'"{safe_col}" = ?')
+                                        params.append(val)
                             cur = hot_conn.execute(
-                                f'DELETE FROM "{tbl}" WHERE "{pk_col}" = ?',
-                                (rec["row"][pk_col],),
+                                f'DELETE FROM "{tbl}" WHERE {" AND ".join(where_clauses)}',
+                                params,
                             )
                             removed_monologues += max(cur.rowcount, 0)
                     hot_conn.execute("COMMIT;")
@@ -1091,16 +1121,35 @@ class EpochColdVault:
 
             restored_typed: list[TypedIntention] = []
             restored_monologue_ids: list[str] = []
+            skipped_active: list[str] = []
 
             with self._open_hot_db() as hot_conn:
                 has_fts = _table_exists(hot_conn, "cylinder_fts")
                 has_probes = _table_exists(hot_conn, "probe_snapshots")
                 has_transitions = _table_exists(hot_conn, "transition_log")
+                intent_cols = {
+                    str(col_row["name"])
+                    for col_row in hot_conn.execute("PRAGMA table_info(intentions)").fetchall()
+                }
+                has_fire_tracking = (
+                    "fire_count" in intent_cols and "last_fired_at" in intent_cols
+                )
 
                 hot_conn.execute("BEGIN IMMEDIATE;")
                 try:
                     for rec in verified["intentions"]:
                         intention = TypedIntention.from_dict(rec["intention"])
+                        existing = hot_conn.execute(
+                            "SELECT status FROM intentions WHERE intent_id = ?",
+                            (intention.intent_id,),
+                        ).fetchone()
+                        if (
+                            existing is not None
+                            and str(existing["status"]) in PROTECTED_ACTIVE_STATUSES
+                        ):
+                            skipped_active.append(intention.intent_id)
+                            continue
+
                         emb_b64 = rec.get("embedding_b64")
                         emb_blob = (
                             base64.b64decode(emb_b64.encode("ascii"))
@@ -1108,43 +1157,181 @@ class EpochColdVault:
                             else None
                         )
                         emb_dim = int(rec.get("embedding_dim") or 0)
+                        fire_count = int(rec.get("fire_count") or 0)
+                        last_fired_at = str(rec.get("last_fired_at") or "")
 
-                        hot_conn.execute(
-                            """
-                            INSERT OR REPLACE INTO intentions (
-                                intent_id, domain, title, scope,
-                                pin_kind, pin_target, pin_predicate_json,
-                                pin_not_before, pin_expires_at,
-                                cancel_cues_json, tags_json,
-                                salience, urgency, status,
-                                source_card_id, evidence_note,
-                                created_at, updated_at,
-                                embedding_blob, embedding_dim
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                intention.intent_id,
-                                intention.domain,
-                                intention.title,
-                                intention.scope,
-                                intention.pin.kind,
-                                intention.pin.target,
-                                json.dumps(intention.pin.predicate, ensure_ascii=False, sort_keys=True),
-                                intention.pin.not_before,
-                                intention.pin.expires_at,
-                                json.dumps(list(intention.cancel_cues), ensure_ascii=False),
-                                json.dumps(list(intention.tags), ensure_ascii=False),
-                                intention.salience,
-                                intention.urgency,
-                                intention.status,
-                                intention.source_card_id,
-                                intention.evidence_note,
-                                intention.created_at,
-                                intention.updated_at,
-                                emb_blob,
-                                emb_dim,
-                            ),
+                        pin_predicate_json = json.dumps(
+                            intention.pin.predicate, ensure_ascii=False, sort_keys=True
                         )
+                        cancel_cues_json = json.dumps(
+                            list(intention.cancel_cues), ensure_ascii=False
+                        )
+                        tags_json = json.dumps(list(intention.tags), ensure_ascii=False)
+
+                        if existing is None:
+                            if has_fire_tracking:
+                                cur = hot_conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO intentions (
+                                        intent_id, domain, title, scope,
+                                        pin_kind, pin_target, pin_predicate_json,
+                                        pin_not_before, pin_expires_at,
+                                        cancel_cues_json, tags_json,
+                                        salience, urgency, status,
+                                        source_card_id, evidence_note,
+                                        created_at, updated_at,
+                                        embedding_blob, embedding_dim,
+                                        fire_count, last_fired_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        intention.intent_id,
+                                        intention.domain,
+                                        intention.title,
+                                        intention.scope,
+                                        intention.pin.kind,
+                                        intention.pin.target,
+                                        pin_predicate_json,
+                                        intention.pin.not_before,
+                                        intention.pin.expires_at,
+                                        cancel_cues_json,
+                                        tags_json,
+                                        intention.salience,
+                                        intention.urgency,
+                                        intention.status,
+                                        intention.source_card_id,
+                                        intention.evidence_note,
+                                        intention.created_at,
+                                        intention.updated_at,
+                                        emb_blob,
+                                        emb_dim,
+                                        fire_count,
+                                        last_fired_at,
+                                    ),
+                                )
+                            else:
+                                cur = hot_conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO intentions (
+                                        intent_id, domain, title, scope,
+                                        pin_kind, pin_target, pin_predicate_json,
+                                        pin_not_before, pin_expires_at,
+                                        cancel_cues_json, tags_json,
+                                        salience, urgency, status,
+                                        source_card_id, evidence_note,
+                                        created_at, updated_at,
+                                        embedding_blob, embedding_dim
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        intention.intent_id,
+                                        intention.domain,
+                                        intention.title,
+                                        intention.scope,
+                                        intention.pin.kind,
+                                        intention.pin.target,
+                                        pin_predicate_json,
+                                        intention.pin.not_before,
+                                        intention.pin.expires_at,
+                                        cancel_cues_json,
+                                        tags_json,
+                                        intention.salience,
+                                        intention.urgency,
+                                        intention.status,
+                                        intention.source_card_id,
+                                        intention.evidence_note,
+                                        intention.created_at,
+                                        intention.updated_at,
+                                        emb_blob,
+                                        emb_dim,
+                                    ),
+                                )
+                            if cur.rowcount <= 0:
+                                skipped_active.append(intention.intent_id)
+                                continue
+                        else:
+                            if has_fire_tracking:
+                                cur = hot_conn.execute(
+                                    """
+                                    UPDATE intentions
+                                    SET domain = ?, title = ?, scope = ?,
+                                        pin_kind = ?, pin_target = ?, pin_predicate_json = ?,
+                                        pin_not_before = ?, pin_expires_at = ?,
+                                        cancel_cues_json = ?, tags_json = ?,
+                                        salience = ?, urgency = ?, status = ?,
+                                        source_card_id = ?, evidence_note = ?,
+                                        created_at = ?, updated_at = ?,
+                                        embedding_blob = ?, embedding_dim = ?,
+                                        fire_count = ?, last_fired_at = ?
+                                    WHERE intent_id = ?
+                                      AND status NOT IN ('formed', 'watching', 'staged')
+                                    """,
+                                    (
+                                        intention.domain,
+                                        intention.title,
+                                        intention.scope,
+                                        intention.pin.kind,
+                                        intention.pin.target,
+                                        pin_predicate_json,
+                                        intention.pin.not_before,
+                                        intention.pin.expires_at,
+                                        cancel_cues_json,
+                                        tags_json,
+                                        intention.salience,
+                                        intention.urgency,
+                                        intention.status,
+                                        intention.source_card_id,
+                                        intention.evidence_note,
+                                        intention.created_at,
+                                        intention.updated_at,
+                                        emb_blob,
+                                        emb_dim,
+                                        fire_count,
+                                        last_fired_at,
+                                        intention.intent_id,
+                                    ),
+                                )
+                            else:
+                                cur = hot_conn.execute(
+                                    """
+                                    UPDATE intentions
+                                    SET domain = ?, title = ?, scope = ?,
+                                        pin_kind = ?, pin_target = ?, pin_predicate_json = ?,
+                                        pin_not_before = ?, pin_expires_at = ?,
+                                        cancel_cues_json = ?, tags_json = ?,
+                                        salience = ?, urgency = ?, status = ?,
+                                        source_card_id = ?, evidence_note = ?,
+                                        created_at = ?, updated_at = ?,
+                                        embedding_blob = ?, embedding_dim = ?
+                                    WHERE intent_id = ?
+                                      AND status NOT IN ('formed', 'watching', 'staged')
+                                    """,
+                                    (
+                                        intention.domain,
+                                        intention.title,
+                                        intention.scope,
+                                        intention.pin.kind,
+                                        intention.pin.target,
+                                        pin_predicate_json,
+                                        intention.pin.not_before,
+                                        intention.pin.expires_at,
+                                        cancel_cues_json,
+                                        tags_json,
+                                        intention.salience,
+                                        intention.urgency,
+                                        intention.status,
+                                        intention.source_card_id,
+                                        intention.evidence_note,
+                                        intention.created_at,
+                                        intention.updated_at,
+                                        emb_blob,
+                                        emb_dim,
+                                        intention.intent_id,
+                                    ),
+                                )
+                            if cur.rowcount <= 0:
+                                skipped_active.append(intention.intent_id)
+                                continue
 
                         if has_fts:
                             hot_conn.execute(
@@ -1261,6 +1448,8 @@ class EpochColdVault:
                 "resealed_count": resealed_count,
                 "intention_ids": [item.intent_id for item in restored_typed],
                 "monologue_ids": restored_monologue_ids,
+                "skipped_active": skipped_active,
+                "skipped_active_count": len(skipped_active),
             }
 
 

@@ -10,14 +10,18 @@ from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import queue
+import sqlite3
 import threading
 import time
 from typing import Any, Callable
 import uuid
 import weakref
+
+_LOGGER = logging.getLogger(__name__)
 
 from rasen_fuukin.bridges.reiji import ReijiCardBridge
 from rasen_fuukin.core.contracts import (
@@ -406,7 +410,9 @@ class RasenShinobuPlugin:
         self._async_ingest: bool = (engine is None) if async_ingest is None else bool(async_ingest)
         self._ingest_queue: queue.Queue[Callable[[], None] | None] | None = None
         self._ingest_thread: threading.Thread | None = None
+        self._orphan_ingest_thread: threading.Thread | None = None
         self._ingest_lock = threading.Lock()
+        self._engine_lock = threading.RLock()
         self._closed: bool = False
 
     def _ensure_ingest_worker(self) -> queue.Queue[Callable[[], None] | None] | None:
@@ -450,80 +456,112 @@ class RasenShinobuPlugin:
             self._closed = True
             work_queue = self._ingest_queue
             worker_thread = self._ingest_thread
+            orphan_thread = self._orphan_ingest_thread
             self._ingest_queue = None
             self._ingest_thread = None
+            if orphan_thread is not None and not orphan_thread.is_alive():
+                self._orphan_ingest_thread = None
+                orphan_thread = None
         if work_queue is not None:
             work_queue.put(None)
-        if (
-            worker_thread is not None
-            and worker_thread.is_alive()
-            and worker_thread is not threading.current_thread()
-        ):
-            worker_thread.join(timeout=timeout)
-        return worker_thread is None or not worker_thread.is_alive()
+        threads_to_join: list[threading.Thread] = []
+        if orphan_thread is not None:
+            threads_to_join.append(orphan_thread)
+        if worker_thread is not None and worker_thread is not orphan_thread:
+            threads_to_join.append(worker_thread)
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        still_alive: threading.Thread | None = None
+        for thread in threads_to_join:
+            if thread.is_alive() and thread is not threading.current_thread():
+                remaining = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+            if thread.is_alive():
+                still_alive = thread
+
+        with self._ingest_lock:
+            if still_alive is not None:
+                self._orphan_ingest_thread = still_alive
+                return False
+            if self._orphan_ingest_thread is not None and not self._orphan_ingest_thread.is_alive():
+                self._orphan_ingest_thread = None
+            return self._orphan_ingest_thread is None
 
     def get_engine(self, kernel: Any = None) -> RasenEngine:
         """Lazily initialize or return the bound RasenEngine."""
-        if self._engine is None:
-            resolved_home = self._home
-            resolved_card_bridge = self._card_bridge
-            env_home = os.environ.get("RASEN_FUUKIN_HOME", "").strip()
-            kernel_home = getattr(kernel, "home", None) if kernel is not None else None
-            kernel_home_path = Path(kernel_home) if kernel_home is not None else None
-            if (
-                resolved_home is None
-                and not env_home
-                and kernel_home_path is not None
-            ):
-                isolated_env = os.environ.get("SHINOBU_ISOLATED_PLUGIN_HOMES", "").strip().lower()
-                force_isolated = isolated_env in {"1", "true", "yes", "on"}
-                is_prod_shinobu_home = False
-                if not force_isolated:
+        with self._engine_lock:
+            if self._closed:
+                raise RuntimeError("RasenShinobuPlugin is closed")
+            if self._engine is None:
+                resolved_home = self._home
+                resolved_card_bridge = self._card_bridge
+                env_home = os.environ.get("RASEN_FUUKIN_HOME", "").strip()
+                kernel_home = getattr(kernel, "home", None) if kernel is not None else None
+                kernel_home_path = Path(kernel_home) if kernel_home is not None else None
+                if (
+                    resolved_home is None
+                    and not env_home
+                    and kernel_home_path is not None
+                ):
+                    isolated_env = os.environ.get("SHINOBU_ISOLATED_PLUGIN_HOMES", "").strip().lower()
+                    force_isolated = isolated_env in {"1", "true", "yes", "on"}
+                    is_prod_shinobu_home = False
+                    if not force_isolated:
+                        try:
+                            is_prod_shinobu_home = (
+                                kernel_home_path.expanduser().resolve()
+                                == (Path.home() / ".shinobu").resolve()
+                            )
+                        except OSError:
+                            is_prod_shinobu_home = False
+                    if self._prefer_global_home or is_prod_shinobu_home:
+                        resolved_home = None
+                    else:
+                        resolved_home = kernel_home_path / "rasen_fuukin"
+                if (
+                    kernel_home_path is not None
+                    and resolved_home is not None
+                    and Path(resolved_home) == kernel_home_path / "rasen_fuukin"
+                    and resolved_card_bridge is None
+                ):
+                    sibling_reiji_home = kernel_home_path / "reiji_maigo"
+                    sibling_reiji_db = sibling_reiji_home / "reiji_maigo.db"
                     try:
-                        is_prod_shinobu_home = (
-                            kernel_home_path.expanduser().resolve()
-                            == (Path.home() / ".shinobu").resolve()
-                        )
+                        if sibling_reiji_db.is_file() and sibling_reiji_db.stat().st_size > 4096:
+                            resolved_card_bridge = ReijiCardBridge(
+                                home=sibling_reiji_home,
+                                db_path=sibling_reiji_db,
+                            )
                     except OSError:
-                        is_prod_shinobu_home = False
-                if self._prefer_global_home or is_prod_shinobu_home:
-                    resolved_home = None
-                else:
-                    resolved_home = kernel_home_path / "rasen_fuukin"
-            if (
-                kernel_home_path is not None
-                and resolved_home is not None
-                and Path(resolved_home) == kernel_home_path / "rasen_fuukin"
-                and resolved_card_bridge is None
-            ):
-                sibling_reiji_home = kernel_home_path / "reiji_maigo"
-                sibling_reiji_db = sibling_reiji_home / "reiji_maigo.db"
-                try:
-                    if sibling_reiji_db.is_file() and sibling_reiji_db.stat().st_size > 4096:
-                        resolved_card_bridge = ReijiCardBridge(
-                            home=sibling_reiji_home,
-                            db_path=sibling_reiji_db,
-                        )
-                except OSError:
-                    pass
-            self._engine = RasenEngine(
-                home=resolved_home,
-                db_path=self._db_path,
-                card_bridge=resolved_card_bridge,
-                load_plugins=self._load_plugins,
-            )
-            self._owns_engine = True
-        return self._engine
+                        pass
+                engine = RasenEngine(
+                    home=resolved_home,
+                    db_path=self._db_path,
+                    card_bridge=resolved_card_bridge,
+                    load_plugins=self._load_plugins,
+                )
+                if self._closed:
+                    engine.close()
+                    raise RuntimeError("RasenShinobuPlugin is closed")
+                self._engine = engine
+                self._owns_engine = True
+            return self._engine
 
     def close(self, *, timeout: float = 20.0) -> None:
         """Drain async ingest queue and close the managed RasenEngine if owned."""
-        if (
-            self._drain_ingest_worker(timeout=timeout)
-            and self._engine is not None
-            and self._owns_engine
-        ):
-            self._engine.close()
-            self._engine = None
+        drained = self._drain_ingest_worker(timeout=timeout)
+        with self._engine_lock:
+            self._closed = True
+            if not drained:
+                _LOGGER.warning(
+                    "RasenShinobuPlugin.close() timed out waiting for ingest worker; "
+                    "deferring engine close while worker thread is still alive."
+                )
+                return
+            if self._engine is not None and self._owns_engine:
+                engine = self._engine
+                self._engine = None
+                engine.close()
 
     def __del__(self) -> None:
         try:
@@ -749,7 +787,6 @@ class RasenShinobuPlugin:
 
     def register_sensors(self, kernel: Any) -> dict[str, Callable[[], Any]]:
         """Register a throttled heartbeat sensor emitting break-seal bubble events."""
-        engine = self.get_engine(kernel)
         last_tick_mono: float | None = None
         if kernel is None:
             kernel_ref: Callable[[], Any] = lambda: None
@@ -761,6 +798,8 @@ class RasenShinobuPlugin:
 
         def _sensor_tick() -> Any:
             nonlocal last_tick_mono
+            if self._closed:
+                return None
             now_mono = time.monotonic()
             if (
                 last_tick_mono is not None
@@ -770,8 +809,19 @@ class RasenShinobuPlugin:
                 return None
             last_tick_mono = now_mono
 
-            report = engine.idle_tick(user_state="auto", sync_cards=True)
             live_kernel = kernel_ref()
+            try:
+                engine = self.get_engine(live_kernel)
+            except RuntimeError as exc:
+                if self._closed or "closed" in str(exc).lower():
+                    return None
+                raise
+            try:
+                report = engine.idle_tick(user_state="auto", sync_cards=True)
+            except (RuntimeError, sqlite3.ProgrammingError) as exc:
+                if self._closed or "closed" in str(exc).lower():
+                    return None
+                raise
             host_bus = getattr(live_kernel, "hooks", None) if live_kernel is not None else None
             dispatched = self._dispatch_break_seals(report, bus=host_bus)
             if not dispatched:
@@ -1020,6 +1070,11 @@ class RasenShinobuPlugin:
             cron_expr = str(data.get("cron") or "").strip()
             if cron_expr:
                 predicate["cron"] = cron_expr
+                predicate["repeatable"] = True
+                predicate["cooldown_sec"] = 60
+                tz_val = str(data.get("tz") or data.get("timezone") or "").strip()
+                if tz_val:
+                    predicate["tz"] = tz_val
             if not predicate:
                 predicate["at"] = str(
                     data.get("now_iso") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

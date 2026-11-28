@@ -449,6 +449,63 @@ class TestSafeBundle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected extra archive members"):
                 import_safe_bundle(extra_bundle, root / "out_extra.sqlite3", master_key=key)
 
+    def test_import_closes_fd_on_zip_open_error_and_removes_stale_wal_shm(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_db = root / "src.sqlite3"
+            bundle = root / "export.zip"
+            dst_db = root / "restored" / "dst.sqlite3"
+            key = b"\x61" * 32
+            self._create_sealed_db(src_db, key)
+            export_safe_bundle(src_db, bundle, master_key=key)
+
+            # 1) zf.open raising must not leak mkstemp fd or leave temp file behind
+            captured: list[tuple[int, str]] = []
+            real_mkstemp = tempfile.mkstemp
+            real_zip_open = zipfile.ZipFile.open
+
+            def _tracking_mkstemp(*args, **kwargs):
+                fd, path = real_mkstemp(*args, **kwargs)
+                captured.append((fd, path))
+                return fd, path
+
+            def _failing_db_open(self_zf, name, mode="r", *args, **kwargs):
+                member_name = name.filename if isinstance(name, zipfile.ZipInfo) else str(name)
+                if member_name == "intentions.sqlite3":
+                    raise RuntimeError("simulated zip open failure")
+                return real_zip_open(self_zf, name, mode, *args, **kwargs)
+
+            with (
+                mock.patch.object(vault_mod.tempfile, "mkstemp", side_effect=_tracking_mkstemp),
+                mock.patch.object(zipfile.ZipFile, "open", autospec=True, side_effect=_failing_db_open),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated zip open failure"):
+                    import_safe_bundle(bundle, dst_db, master_key=key)
+
+            self.assertEqual(len(captured), 1)
+            leaked_fd, tmp_path = captured[0]
+            with self.assertRaises(OSError):
+                os.fstat(leaked_fd)
+            self.assertFalse(Path(tmp_path).exists())
+
+            # 2) Overwriting an existing DB removes stale -wal and -shm sidecar files
+            imp1 = import_safe_bundle(bundle, dst_db, master_key=key)
+            self.assertEqual(imp1["status"], "imported")
+            with closing(sqlite3.connect(str(dst_db))) as conn:
+                conn.execute("DELETE FROM intentions WHERE intent_id = 'int-a'")
+                conn.commit()
+            wal_path = Path(str(dst_db) + "-wal")
+            shm_path = Path(str(dst_db) + "-shm")
+            wal_path.write_bytes(b"stale-wal-bytes")
+            shm_path.write_bytes(b"stale-shm-bytes")
+
+            imp2 = import_safe_bundle(bundle, dst_db, master_key=key, overwrite=True)
+            self.assertEqual(imp2["status"], "overwritten")
+            self.assertFalse(wal_path.exists())
+            self.assertFalse(shm_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

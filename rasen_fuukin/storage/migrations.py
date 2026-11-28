@@ -10,7 +10,7 @@ import sqlite3
 from typing import Any, Callable, Sequence
 from urllib.parse import unquote, urlparse
 
-CURRENT_SCHEMA_VERSION: int = 2
+CURRENT_SCHEMA_VERSION: int = 3
 
 _FTS_SHADOW_SUFFIXES: tuple[str, ...] = (
     "_data",
@@ -232,6 +232,64 @@ def _migrate_v2_intentions_fire_tracking(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v3_rebuild_cylinder_fts(conn: sqlite3.Connection) -> None:
+    """Idempotently rebuild ``cylinder_fts`` using the Unicode-aware tokenizer."""
+    tables = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('intentions', 'cylinder_fts');"
+        ).fetchall()
+    }
+    if "intentions" not in tables or "cylinder_fts" not in tables:
+        return
+
+    import json
+    from rasen_fuukin.cylinder.matcher import tokenize_mixed
+
+    def _join_list_json(raw: Any) -> str:
+        if not isinstance(raw, str) or not raw.strip():
+            return ""
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return ""
+        if isinstance(parsed, list):
+            return " ".join(str(item) for item in parsed if item is not None)
+        return ""
+
+    def _tokens_str(text: Any) -> str:
+        if not isinstance(text, str) or not text:
+            return ""
+        return " ".join(tokenize_mixed(text))
+
+    rows = conn.execute(
+        """
+        SELECT intent_id, domain, title, scope, tags_json, cancel_cues_json
+        FROM intentions
+        ORDER BY intent_id ASC;
+        """
+    ).fetchall()
+
+    conn.execute("DELETE FROM cylinder_fts;")
+    for row in rows:
+        conn.execute(
+            """
+            INSERT INTO cylinder_fts (
+                intent_id, domain, title_tokens, scope_tokens, tags_tokens, cancel_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?);
+            """,
+            (
+                str(row[0]),
+                str(row[1]),
+                _tokens_str(row[2]),
+                _tokens_str(row[3]),
+                _tokens_str(_join_list_json(row[4])),
+                _tokens_str(_join_list_json(row[5])),
+            ),
+        )
+
+
 DEFAULT_MIGRATION_STEPS: tuple[SchemaMigrationStep, ...] = (
     SchemaMigrationStep(
         version=1,
@@ -242,6 +300,11 @@ DEFAULT_MIGRATION_STEPS: tuple[SchemaMigrationStep, ...] = (
         version=2,
         name="intentions_fire_tracking",
         upgrade=_migrate_v2_intentions_fire_tracking,
+    ),
+    SchemaMigrationStep(
+        version=3,
+        name="rebuild_cylinder_fts_unicode_tokenizer",
+        upgrade=_migrate_v3_rebuild_cylinder_fts,
     ),
 )
 

@@ -68,18 +68,18 @@ class _FakeAvailableReijiBridge(ReijiCardBridge):
 
 class TestV051FinalPolishGate(unittest.TestCase):
     def test_v051_version_metadata_and_banner_v5_finalization(self) -> None:
-        self.assertEqual(rasen_fuukin.__version__, "0.5.1")
-        self.assertEqual(ENGINE_VERSION, "0.5.1")
-        self.assertEqual(SERVER_VERSION, "0.5.1")
+        self.assertEqual(rasen_fuukin.__version__, "0.6.0")
+        self.assertEqual(ENGINE_VERSION, "0.6.0")
+        self.assertEqual(SERVER_VERSION, "0.6.0")
 
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["version"], "0.5.1")
+        self.assertEqual(pyproject["project"]["version"], "0.6.0")
         self.assertEqual(pyproject["project"]["dependencies"], [])
 
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         readme_head = readme_text[:1000]
-        self.assertIn("v0.5.1", readme_head)
-        self.assertIn("Version-0.5.1", readme_head)
+        self.assertIn("v0.6.0", readme_head)
+        self.assertIn("Version-0.6.0", readme_head)
         self.assertNotIn("banner.svg", readme_text)
         self.assertFalse((REPO_ROOT / "assets" / "banner.svg").exists())
 
@@ -240,13 +240,13 @@ class TestV051FinalPolishGate(unittest.TestCase):
             rc1, out1, err1 = _run_cli(["status", "--home", tmp, "--json", "--disable-plugins"])
             self.assertEqual(rc1, 0, err1)
             payload1 = json.loads(out1)
-            self.assertEqual(payload1["version"], "0.5.1")
+            self.assertEqual(payload1["version"], "0.6.0")
             self.assertFalse(payload1["card_bridge_connected"])
 
             rc2, out2, err2 = _run_cli(["--home", tmp, "--json", "--disable-plugins", "status"])
             self.assertEqual(rc2, 0, err2)
             payload2 = json.loads(out2)
-            self.assertEqual(payload2["version"], "0.5.1")
+            self.assertEqual(payload2["version"], "0.6.0")
 
             rc3, out3, err3 = _run_cli(["bench", "list-cases", "--json"])
             self.assertEqual(rc3, 0, err3)

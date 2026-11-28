@@ -99,6 +99,33 @@ class ReplayGuard:
             return True
 
 
+def _get_header_values(headers: Mapping[str, str] | Any, name: str) -> list[str]:
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        raw = get_all(name)
+        if raw is None:
+            return []
+        return [str(v) for v in raw]
+    target_lower = name.lower()
+    items = getattr(headers, "items", None)
+    if callable(items):
+        matches = [
+            str(value)
+            for key, value in items()
+            if str(key).lower() == target_lower and value is not None
+        ]
+        if matches:
+            return matches
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        direct = getter(name)
+        if direct is not None:
+            return [str(direct)]
+    return []
+
+
 def _get_header(headers: Mapping[str, str] | Any, name: str) -> str | None:
     if headers is None:
         return None
@@ -173,15 +200,24 @@ def validate_loopback_request(
 
     Returns ``(ok, http_status, reason)``.
     """
-    host = _get_header(headers, "Host")
+    host_values = _get_header_values(headers, "Host")
+    if len(host_values) > 1:
+        return False, 403, "duplicate host header"
+    host = host_values[0] if host_values else None
     if not is_allowed_host(host):
         return False, 403, "forbidden host"
 
-    origin = _get_header(headers, "Origin")
+    origin_values = _get_header_values(headers, "Origin")
+    if len(origin_values) > 1:
+        return False, 403, "duplicate origin header"
+    origin = origin_values[0] if origin_values else None
     if not is_allowed_origin(origin):
         return False, 403, "forbidden origin"
 
-    sec_fetch_site = _get_header(headers, "Sec-Fetch-Site")
+    sfs_values = _get_header_values(headers, "Sec-Fetch-Site")
+    if len(sfs_values) > 1:
+        return False, 403, "duplicate sec-fetch-site header"
+    sec_fetch_site = sfs_values[0] if sfs_values else None
     if not is_allowed_sec_fetch_site(sec_fetch_site):
         return False, 403, "forbidden sec-fetch-site"
 
@@ -241,12 +277,32 @@ class _RasenRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json_body(self, *, allow_empty: bool = False) -> tuple[dict[str, Any] | None, int, str]:
-        raw_len = self.headers.get("Content-Length")
+        te_headers = (
+            self.headers.get_all("Transfer-Encoding")
+            if hasattr(self.headers, "get_all")
+            else (
+                [self.headers.get("Transfer-Encoding")]
+                if self.headers.get("Transfer-Encoding") is not None
+                else None
+            )
+        )
+        if te_headers:
+            self.close_connection = True
+            return None, 400, "transfer-encoding not supported"
+
+        cl_values = _get_header_values(self.headers, "Content-Length")
+        if len(cl_values) > 1:
+            self.close_connection = True
+            return None, 400, "duplicate content-length"
+        raw_len = cl_values[0] if cl_values else None
         if raw_len is None or not raw_len.strip():
             if allow_empty:
                 return {}, 200, "ok"
             self.close_connection = True
             return None, 400, "missing content-length"
+        if "," in raw_len:
+            self.close_connection = True
+            return None, 400, "duplicate content-length"
         try:
             length = int(raw_len.strip())
         except ValueError:
@@ -394,7 +450,6 @@ class _RasenRequestHandler(BaseHTTPRequestHandler):
                 proposal_id = payload.get("proposal_id")
                 approve = payload.get("approve")
                 actor = str(payload.get("actor") or "user")
-                now_epoch = payload.get("now_epoch")
                 if not isinstance(proposal_id, str) or not proposal_id.strip():
                     self._send_json(400, {"ok": False, "error": "proposal_id must be a non-empty string"})
                     return
@@ -406,7 +461,7 @@ class _RasenRequestHandler(BaseHTTPRequestHandler):
                         proposal_id,
                         approve=approve,
                         actor=actor,
-                        now_epoch=None if now_epoch is None else float(now_epoch),
+                        now_epoch=None,
                     )
                 except KeyError:
                     self._send_json(404, {"ok": False, "error": "proposal not found"})
@@ -425,13 +480,12 @@ class _RasenRequestHandler(BaseHTTPRequestHandler):
                 intent_id = payload.get("intent_id")
                 command = payload.get("command")
                 summary = str(payload.get("summary") or "")
-                now_epoch = payload.get("now_epoch")
                 try:
                     result = gate.propose(
                         str(intent_id or ""),
                         command,  # type: ignore[arg-type]
                         summary=summary,
-                        now_epoch=None if now_epoch is None else float(now_epoch),
+                        now_epoch=None,
                     )
                 except (TypeError, ValueError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})

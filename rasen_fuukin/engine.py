@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -32,7 +33,13 @@ from rasen_fuukin.core.contracts import (
 )
 from rasen_fuukin.core.kernel import ENV_HOME, RasenKernel
 from rasen_fuukin.cylinder.matcher import sparse_similarity
-from rasen_fuukin.cylinder.store import IntentionCylinder
+from rasen_fuukin.cylinder.store import (
+    TERMINAL_STATUSES,
+    IntentionCylinder,
+    validate_pin,
+)
+
+DEFAULT_REPEATABLE_COOLDOWN_SEC: int = 3600
 from rasen_fuukin.daemon import RasenDaemonRunner
 from rasen_fuukin.fuzetsu.reservoir import ThoughtReservoir
 from rasen_fuukin.fuzetsu.sandbox import FuzetsuSandbox, ProbeFn
@@ -75,7 +82,7 @@ if TYPE_CHECKING:
     from rasen_fuukin.plugins.thermal_radar import ThermalRadar
 
 DEFAULT_DB_FILENAME: str = "rasen_fuukin.db"
-ENGINE_VERSION: str = "0.5.1"
+ENGINE_VERSION: str = "0.6.0"
 _DOMAIN_SET: frozenset[str] = frozenset(LOCKED_DOMAINS)
 _TERMINAL_STATUSES: frozenset[str] = frozenset({"enacted", "self_cancelled", "expired"})
 _ROI_SAVED_TOKENS_BREAK_SEAL: int = 2_400
@@ -432,15 +439,6 @@ class RasenEngine:
             if circuit_breaker is not None
             else RunawayCircuitBreaker()
         )
-        self.audit_ledger: AuditChainLedger = (
-            audit_ledger
-            if audit_ledger is not None
-            else AuditChainLedger(self.db_path, hub=self.db_hub)
-        )
-
-        self.presence: FlowPresenceTracker = (
-            presence if presence is not None else FlowPresenceTracker()
-        )
         has_explicit_home = (
             home is not None
             or kernel is not None
@@ -455,6 +453,23 @@ class RasenEngine:
             self.vault = SecretVault(Path(self.db_path).parent / DEFAULT_VAULT_FILENAME)
         else:
             self.vault = SecretVault(self.home / DEFAULT_VAULT_FILENAME)
+
+        use_audit_vault = (
+            not self._is_memory_db or vault is not None or vault_path is not None
+        )
+        self.audit_ledger: AuditChainLedger = (
+            audit_ledger
+            if audit_ledger is not None
+            else AuditChainLedger(
+                self.db_path,
+                hub=self.db_hub,
+                vault=self.vault if use_audit_vault else None,
+            )
+        )
+
+        self.presence: FlowPresenceTracker = (
+            presence if presence is not None else FlowPresenceTracker()
+        )
 
         self._picker_auto_wired: bool = False
         if picker is not None:
@@ -671,6 +686,7 @@ class RasenEngine:
         *,
         embedding: Sequence[float] | None = None,
         origin_trust: str | None = None,
+        allow_reopen: bool = False,
     ) -> TypedIntention:
         """Persist a prospective intention into the cylinder and emit commit hooks."""
         if not isinstance(intent, TypedIntention):
@@ -686,8 +702,32 @@ class RasenEngine:
                 normalized,
                 origin_trust=origin_trust,
             )
+        validate_pin(normalized.pin)
         with self.db_hub.transaction():
-            stored = self.cylinder.upsert(normalized, embedding=embedding)
+            existing = self.cylinder.get(normalized.intent_id)
+            if (
+                existing is not None
+                and existing.status in TERMINAL_STATUSES
+                and not allow_reopen
+            ):
+                self.audit_ledger.append(
+                    "commit_intention_skipped_terminal",
+                    existing.intent_id,
+                    {
+                        "domain": existing.domain,
+                        "status": existing.status,
+                        "committed": False,
+                        "reason": "terminal",
+                        "origin_trust": origin_trust or "user_verified",
+                    },
+                    now_iso=ts,
+                )
+                return existing
+            stored = self.cylinder.upsert(
+                normalized,
+                embedding=embedding,
+                allow_reopen=allow_reopen,
+            )
             self.seals.seal(stored, now_iso=stored.updated_at or ts)
             self.audit_ledger.append(
                 "commit_intention",
@@ -731,7 +771,8 @@ class RasenEngine:
                             existing,
                             evidence_note=evidence_note.strip(),
                             updated_at=ts,
-                        )
+                        ),
+                        allow_reopen=True,
                     )
                 else:
                     updated = self.cylinder.mark_enacted(intent_id, evidence_note, ts)
@@ -1020,7 +1061,7 @@ class RasenEngine:
         self,
         now_iso: str | None = None,
         *,
-        default_cooldown_sec: float = 0.0,
+        default_cooldown_sec: float = DEFAULT_REPEATABLE_COOLDOWN_SEC,
         _require_strict_advance: bool = False,
     ) -> list[TypedIntention]:
         """Re-arm repeatable ``staged`` intentions back to ``watching`` after cooldown."""
@@ -1029,6 +1070,16 @@ class RasenEngine:
         staged_items = self.cylinder.list_intentions(status="staged")
         if not staged_items:
             return []
+
+        if (
+            isinstance(default_cooldown_sec, bool)
+            or not isinstance(default_cooldown_sec, (int, float))
+            or not math.isfinite(float(default_cooldown_sec))
+            or float(default_cooldown_sec) <= 0.0
+        ):
+            effective_default_cd = float(DEFAULT_REPEATABLE_COOLDOWN_SEC)
+        else:
+            effective_default_cd = float(default_cooldown_sec)
 
         pending_intent_ids = {
             t.intent_id for t in self.reservoir.list_thoughts(status="pending")
@@ -1049,12 +1100,17 @@ class RasenEngine:
 
             raw_cd = pred.get(
                 "cooldown_sec",
-                pred.get("cooldown_seconds", pred.get("repeat_cooldown_sec", default_cooldown_sec)),
+                pred.get("cooldown_seconds", pred.get("repeat_cooldown_sec", effective_default_cd)),
             )
-            if isinstance(raw_cd, bool) or not isinstance(raw_cd, (int, float)):
-                cooldown_sec = max(0.0, float(default_cooldown_sec))
+            if (
+                isinstance(raw_cd, bool)
+                or not isinstance(raw_cd, (int, float))
+                or not math.isfinite(float(raw_cd))
+                or float(raw_cd) <= 0.0
+            ):
+                cooldown_sec = effective_default_cd
             else:
-                cooldown_sec = max(0.0, float(raw_cd))
+                cooldown_sec = float(raw_cd)
 
             fire_stats = self.cylinder.get_fire_stats(item.intent_id)
             last_ts = fire_stats.get("last_fired_at") or item.updated_at or item.created_at
@@ -1119,9 +1175,11 @@ class RasenEngine:
         )
 
         with self.db_hub.transaction():
+            pre_eval_active = self.cylinder.list_intentions(status=("formed", "watching"))
+            pre_eval_active_ids = {item.intent_id for item in pre_eval_active}
             pre_eval_valid_ids = {
                 item.intent_id
-                for item in self.cylinder.list_intentions(status=("formed", "watching"))
+                for item in pre_eval_active
                 if self.seals.verify(item)
             }
             due_intentions = self.cylinder.evaluate_due_pins(
@@ -1130,10 +1188,32 @@ class RasenEngine:
                 state_map=state_map,
                 probe_targets=self.sandbox.registered_targets(),
             )
-            if pre_eval_valid_ids:
-                for exp_item in self.cylinder.list_intentions(status="expired"):
-                    if exp_item.intent_id in pre_eval_valid_ids:
-                        self.seals.seal(exp_item, now_iso=ts)
+            if pre_eval_active_ids:
+                for term_item in self.cylinder.list_intentions(
+                    status=("expired", "self_cancelled")
+                ):
+                    if term_item.intent_id not in pre_eval_active_ids:
+                        continue
+                    if term_item.intent_id in pre_eval_valid_ids:
+                        self.seals.seal(term_item, now_iso=ts)
+                    if term_item.status == "self_cancelled":
+                        transitions = self.cylinder.get_transitions(term_item.intent_id)
+                        last_tr = transitions[-1] if transitions else None
+                        if (
+                            last_tr is not None
+                            and last_tr.get("reason") == "invalid_pin"
+                        ):
+                            self.audit_ledger.append(
+                                "pin_invalid_isolated",
+                                term_item.intent_id,
+                                {
+                                    "domain": term_item.domain,
+                                    "status": term_item.status,
+                                    "reason": "invalid_pin",
+                                    "detail": last_tr.get("detail", {}),
+                                },
+                                now_iso=ts,
+                            )
 
         break_seal: list[dict[str, Any]] = []
         whisper_pool: list[dict[str, Any]] = []
@@ -1175,6 +1255,7 @@ class RasenEngine:
                 briefing,
                 now_iso=ts,
                 user_state=resolved_user_state,
+                commit_budget=False,
             )
 
             if decision.outcome == "self_cancel":
@@ -1218,11 +1299,23 @@ class RasenEngine:
                     cur = self.cylinder.get(intent.intent_id)
                     if cur is None or cur.status not in ("formed", "watching"):
                         continue
-                    allowed, breaker_reason = self.circuit_breaker.allow_break_seal(
-                        intent.intent_id,
-                        now_epoch,
-                    )
-                    if allowed:
+                    has_budget = self.gate.remaining_budget(ts) > 0
+                    allowed = False
+                    breaker_reason = ""
+                    budget_committed = False
+                    if has_budget:
+                        allowed, breaker_reason = self.circuit_breaker.allow_break_seal(
+                            intent.intent_id,
+                            now_epoch,
+                        )
+                        if allowed:
+                            budget_committed = self.gate.commit_interruption(
+                                intent,
+                                decision,
+                                now_iso=ts,
+                                user_state=resolved_user_state,
+                            )
+                    if allowed and budget_committed:
                         updated = self.cylinder.transition(
                             intent.intent_id,
                             "staged",
@@ -1267,7 +1360,7 @@ class RasenEngine:
                                 "summary": briefing.delta_summary.strip() or updated.title,
                                 "created_at": ts,
                             }
-                    else:
+                    elif has_budget and not allowed:
                         circuit_breaker_tripped.append(intent.intent_id)
                         degraded_decision = replace(
                             decision,
@@ -1332,6 +1425,66 @@ class RasenEngine:
                                 "decision": degraded_decision.to_dict(),
                                 "thought": deposited.to_dict(),
                                 "circuit_breaker_tripped": True,
+                            }
+                        )
+                    else:
+                        degraded_decision = replace(
+                            decision,
+                            outcome="whisper_pool",
+                            reason="budget_exhausted_whisper_pool",
+                        )
+                        updated = self.cylinder.transition(
+                            intent.intent_id,
+                            "staged",
+                            degraded_decision.reason,
+                            ts,
+                            detail={
+                                "outcome": "whisper_pool",
+                                "original_outcome": "break_seal",
+                                "net_voi": decision.net_voi,
+                            },
+                        )
+                        self.seals.seal(updated, now_iso=ts)
+                        thought = WhisperThought(
+                            thought_id=f"wt_{intent.intent_id}_{uuid.uuid4().hex[:8]}",
+                            intent_id=intent.intent_id,
+                            domain=intent.domain,
+                            summary=briefing.delta_summary.strip() or intent.title,
+                            staged_payload={
+                                "briefing": briefing.to_dict(),
+                                "decision": degraded_decision.to_dict(),
+                            },
+                            tags=intent.tags,
+                            salience=_clamp_unit(max(intent.salience, briefing.estimated_voi), 0.5),
+                            status="pending",
+                            created_at=ts,
+                        )
+                        deposited = self.reservoir.deposit(thought)
+                        self.audit_ledger.append(
+                            "whisper_pool",
+                            intent.intent_id,
+                            {
+                                "domain": intent.domain,
+                                "reason": degraded_decision.reason,
+                                "thought_id": deposited.thought_id,
+                            },
+                            now_iso=ts,
+                        )
+                        self.roi.record_event(
+                            "whisper_pool",
+                            prompt_tokens=0,
+                            cached_l0_tokens=0,
+                            completion_tokens=0,
+                            saved_flagship_tokens=_ROI_SAVED_TOKENS_WHISPER_POOL,
+                            intent_id=intent.intent_id,
+                            now_iso=ts,
+                        )
+                        whisper_pool.append(
+                            {
+                                "intent": updated.to_dict(),
+                                "briefing": briefing.to_dict(),
+                                "decision": degraded_decision.to_dict(),
+                                "thought": deposited.to_dict(),
                             }
                         )
                 if tray_payload is not None and self.tray_controller is not None:
@@ -1538,6 +1691,15 @@ class RasenEngine:
             and overwrite
             and Path(target).expanduser().resolve() == Path(self.db_path).expanduser().resolve()
         )
+        old_auto_bridge = self._auto_card_bridge if replacing_self else None
+        had_auto_bridge = old_auto_bridge is not None
+        auto_bridge_home = (
+            getattr(old_auto_bridge, "_home", None)
+            if old_auto_bridge is not None
+            else None
+        )
+        if auto_bridge_home is None and old_auto_bridge is not None:
+            auto_bridge_home = getattr(old_auto_bridge, "home", None)
         if replacing_self:
             self.close()
         try:
@@ -1556,16 +1718,86 @@ class RasenEngine:
                     hub=self.db_hub,
                     owns_hub=True,
                 )
+                if self.builtin_probes_attached:
+                    from rasen_fuukin.plugins.probes import attach_builtin_probes
+
+                    attach_builtin_probes(self.sandbox, hub=self.db_hub)
+                if had_auto_bridge:
+                    reconnected_bridge: Any = None
+                    reconnected_ok = False
+                    try:
+                        from rasen_fuukin.bridges.reiji import ReijiCardBridge
+
+                        if auto_bridge_home is not None:
+                            reconnected_bridge = ReijiCardBridge(home=auto_bridge_home)
+                        else:
+                            reiji_env_home = str(
+                                os.environ.get("REIJI_MAIGO_HOME", "") or ""
+                            ).strip()
+                            is_isolated_home = False
+                            if not reiji_env_home:
+                                try:
+                                    is_isolated_home = (
+                                        self.home.expanduser().resolve()
+                                        != (Path.home() / ".rasen_fuukin").resolve()
+                                    )
+                                except OSError:
+                                    is_isolated_home = True
+                            if is_isolated_home:
+                                reconnected_bridge = ReijiCardBridge(
+                                    home=self.home.parent / "reiji_maigo"
+                                )
+                            else:
+                                reconnected_bridge = ReijiCardBridge()
+                        if reconnected_bridge.is_available:
+                            self.kernel.register_providers(
+                                card_bridge=reconnected_bridge,
+                                name="reiji_bridge",
+                                default=True,
+                                replace=True,
+                            )
+                            self._auto_card_bridge = reconnected_bridge
+                            if not isinstance(
+                                getattr(type(self), "card_bridge", None), property
+                            ):
+                                if (
+                                    self.card_bridge is old_auto_bridge
+                                    or self.card_bridge is None
+                                ):
+                                    self.card_bridge = reconnected_bridge
+                            reconnected_ok = True
+                    except Exception:
+                        pass
+                    finally:
+                        if not reconnected_ok and reconnected_bridge is not None:
+                            close_fn = getattr(reconnected_bridge, "close", None)
+                            if callable(close_fn):
+                                try:
+                                    close_fn()
+                                except Exception:
+                                    pass
+                        if not reconnected_ok:
+                            self._auto_card_bridge = None
+                            if not isinstance(
+                                getattr(type(self), "card_bridge", None), property
+                            ):
+                                if self.card_bridge is old_auto_bridge:
+                                    self.card_bridge = None
                 self.reservoir = ThoughtReservoir(
                     self.db_path,
                     similarity_fn=self._similarity_fn,
                     hub=self.db_hub,
                 )
+                active_card_bridge = (
+                    self.card_bridge
+                    if self.card_bridge is not None
+                    else self.kernel.get_provider("card_bridge")
+                )
                 self.gate = VoICalibrationGate(
                     self.db_path,
                     max_daily_budget=self._max_daily_budget,
                     default_threshold=self._default_threshold,
-                    card_bridge=self.card_bridge,
+                    card_bridge=active_card_bridge,
                     hub=self.db_hub,
                 )
                 self.audit_ledger = AuditChainLedger(self.db_path, hub=self.db_hub)
@@ -2023,11 +2255,13 @@ class RasenEngine:
         for item in intentions:
             by_status[item.status] = by_status.get(item.status, 0) + 1
         pending_whispers = self.reservoir.list_thoughts(status="pending")
+        with self.db_hub.locked() as conn:
+            schema_ver = get_schema_version(conn)
         return {
             "version": ENGINE_VERSION,
             "home": str(self.home),
             "db_path": str(self.db_path),
-            "schema_version": get_schema_version(self.db_hub.connection),
+            "schema_version": schema_ver,
             "now_iso": ts,
             "intentions_total": len(intentions),
             "intentions_by_status": by_status,

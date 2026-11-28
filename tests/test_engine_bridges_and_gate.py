@@ -602,6 +602,13 @@ class TestShinobuBridge(unittest.TestCase):
     """Verify duck-typed ShinobuPlugin tools, CLI registration, and hooks."""
 
     def test_shinobu_plugin_five_tools_hooks_and_cli(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        env_patcher = patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("RASEN_FUUKIN_HOME", None)
         with tempfile.TemporaryDirectory() as tmp:
             kernel = _MockShinobuKernel(home=Path(tmp) / "shinobu_home")
             plugin = create_plugin(load_plugins=False, async_ingest=False)
@@ -1098,6 +1105,290 @@ class TestReijiBridgeZeroOverlapMGRRegression(unittest.TestCase):
                 self.assertIn("c_ci_done", decision_related.reason)
             finally:
                 gate.close()
+
+
+class TestRound3EngineHardening(unittest.TestCase):
+    """Regression tests for T06: budget non-leakage, hot import rewire, and locked status."""
+
+    def test_circuit_breaker_degradation_and_state_race_do_not_leak_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with RasenEngine(
+                home=Path(tmp) / "budget_home",
+                max_daily_budget=2,
+                load_plugins=False,
+            ) as engine:
+                ts = "2026-11-29T02:00:00Z"
+
+                # 1) Circuit breaker trips -> degrades to whisper_pool with zero budget spend
+                engine.commit_intention(
+                    TypedIntention(
+                        intent_id="i_cb_trip",
+                        domain="infra",
+                        title="Cluster alert tripped",
+                        scope="Verify no budget leak on circuit breaker trip",
+                        pin=TriggerPin(
+                            kind="event_cue",
+                            target="cb_probe",
+                            predicate={"event": "cb_probe"},
+                        ),
+                        salience=0.9,
+                        urgency=0.9,
+                    )
+                )
+                engine.register_probe(
+                    "cb_probe",
+                    lambda _intent: {
+                        "has_delta": True,
+                        "summary": "Critical node alert",
+                        "facts": {"node": "n1"},
+                        "voi": 0.9,
+                    },
+                )
+                orig_allow = engine.circuit_breaker.allow_break_seal
+                engine.circuit_breaker.allow_break_seal = (  # type: ignore[method-assign]
+                    lambda _iid, _epoch: (False, "simulated_trip")
+                )
+                try:
+                    rep1 = engine.idle_tick(now_iso=ts, user_state="normal", events=("cb_probe",))
+                finally:
+                    engine.circuit_breaker.allow_break_seal = orig_allow  # type: ignore[method-assign]
+
+                self.assertEqual(rep1["break_seal"], [])
+                self.assertEqual(rep1["circuit_breaker_tripped"], ["i_cb_trip"])
+                self.assertEqual(len(rep1["whisper_pool"]), 1)
+                self.assertEqual(rep1["remaining_budget"], 2)
+
+                # 2) Concurrent state transition between evaluate and transaction -> no budget leak
+                engine.commit_intention(
+                    TypedIntention(
+                        intent_id="i_raced",
+                        domain="infra",
+                        title="Raced intention",
+                        scope="Resolved before transaction acquires lock",
+                        pin=TriggerPin(
+                            kind="event_cue",
+                            target="race_probe",
+                            predicate={"event": "race_probe"},
+                        ),
+                        salience=0.9,
+                        urgency=0.9,
+                    )
+                )
+                engine.register_probe(
+                    "race_probe",
+                    lambda _intent: {
+                        "has_delta": True,
+                        "summary": "Alert before race resolution",
+                        "facts": {},
+                        "voi": 0.9,
+                    },
+                )
+                orig_eval = engine.gate.evaluate
+
+                def _eval_with_race(*args: Any, **kwargs: Any) -> Any:
+                    dec = orig_eval(*args, **kwargs)
+                    engine.resolve_intention(
+                        "i_raced",
+                        status="enacted",
+                        evidence_note="Resolved concurrently before tx.",
+                        now_iso=ts,
+                    )
+                    return dec
+
+                engine.gate.evaluate = _eval_with_race  # type: ignore[method-assign]
+                try:
+                    rep2 = engine.idle_tick(now_iso=ts, user_state="normal", events=("race_probe",))
+                finally:
+                    engine.gate.evaluate = orig_eval  # type: ignore[method-assign]
+
+                self.assertEqual(rep2["break_seal"], [])
+                self.assertEqual(rep2["remaining_budget"], 2)
+
+                # 3) Concurrent budget exhaustion between evaluate and tx -> smooth whisper_pool fallback
+                engine.commit_intention(
+                    TypedIntention(
+                        intent_id="i_budget_race",
+                        domain="infra",
+                        title="Budget race intention",
+                        scope="Budget consumed concurrently before tx",
+                        pin=TriggerPin(
+                            kind="event_cue",
+                            target="budget_race_probe",
+                            predicate={"event": "budget_race_probe"},
+                        ),
+                        salience=0.9,
+                        urgency=0.9,
+                    )
+                )
+                engine.register_probe(
+                    "budget_race_probe",
+                    lambda _intent: {
+                        "has_delta": True,
+                        "summary": "Alert encountering exhausted budget in tx",
+                        "facts": {},
+                        "voi": 0.9,
+                    },
+                )
+
+                def _eval_and_drain_budget(intent: TypedIntention, briefing: Any, **kwargs: Any) -> Any:
+                    dec = orig_eval(intent, briefing, **kwargs)
+                    # Simulate other workers draining the remaining 2 units before tx runs
+                    engine.gate.commit_interruption(intent, dec, now_iso=ts, user_state="normal")
+                    engine.gate.commit_interruption(intent, dec, now_iso=ts, user_state="normal")
+                    return dec
+
+                engine.gate.evaluate = _eval_and_drain_budget  # type: ignore[method-assign]
+                try:
+                    rep3 = engine.idle_tick(
+                        now_iso=ts,
+                        user_state="normal",
+                        events=("budget_race_probe",),
+                    )
+                finally:
+                    engine.gate.evaluate = orig_eval  # type: ignore[method-assign]
+
+                self.assertEqual(rep3["break_seal"], [])
+                self.assertEqual(len(rep3["whisper_pool"]), 1)
+                self.assertEqual(
+                    rep3["whisper_pool"][0]["decision"]["reason"],
+                    "budget_exhausted_whisper_pool",
+                )
+                self.assertEqual(rep3["remaining_budget"], 0)
+
+    def test_import_bundle_overwrite_reattaches_builtin_probes_and_reconnects_auto_bridge(self) -> None:
+        from unittest import mock
+        from rasen_fuukin.plugins import probes as builtin_probes_mod
+
+        class _FakeAutoReijiBridge:
+            instances: list["_FakeAutoReijiBridge"] = []
+
+            def __init__(self, *, home: Path | None = None) -> None:
+                self._home = home
+                self.closed = False
+                self.is_available = True
+                self.instances.append(self)
+
+            def recall_cards(
+                self,
+                query: str,
+                *,
+                domain: str | None = None,
+                top_k: int = 5,
+            ) -> list[dict[str, Any]]:
+                if self.closed:
+                    raise RuntimeError("closed auto bridge")
+                return []
+
+            def list_foresight_cards(self, *, now_iso: str | None = None) -> list[dict[str, Any]]:
+                if self.closed:
+                    raise RuntimeError("closed auto bridge")
+                return []
+
+            def close(self) -> None:
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "rasen_import_home"
+            bundle_path = root / "backup.zip"
+
+            with mock.patch(
+                "rasen_fuukin.bridges.reiji.ReijiCardBridge",
+                _FakeAutoReijiBridge,
+            ), mock.patch.object(
+                builtin_probes_mod,
+                "attach_builtin_probes",
+                wraps=builtin_probes_mod.attach_builtin_probes,
+            ) as spy_attach:
+                with RasenEngine(home=home, env={"RASEN_FUUKIN_DISABLE_PLUGINS": "0"}) as engine:
+                    self.assertTrue(engine.builtin_probes_attached)
+                    self.assertEqual(len(_FakeAutoReijiBridge.instances), 1)
+                    old_bridge = engine._auto_card_bridge
+                    self.assertIsNotNone(old_bridge)
+                    old_hub = engine.db_hub
+
+                    engine.commit_intention(
+                        TypedIntention(
+                            intent_id="i_imported",
+                            domain="proj",
+                            title="Imported check",
+                            scope="Check after hot overwrite import",
+                            pin=TriggerPin(
+                                kind="time_window",
+                                target="stale_audit_probe",
+                                predicate={"at": "2026-11-28T08:00:00Z"},
+                            ),
+                            salience=0.7,
+                            urgency=0.3,
+                        )
+                    )
+                    engine.export_bundle(bundle_path)
+                    attach_calls_before = spy_attach.call_count
+
+                    engine.import_bundle(bundle_path, overwrite=True)
+
+                    self.assertIsNot(engine.db_hub, old_hub)
+                    self.assertEqual(spy_attach.call_count, attach_calls_before + 1)
+                    self.assertIs(spy_attach.call_args.kwargs.get("hub"), engine.db_hub)
+
+                    # Auto bridge was closed during overwrite and cleanly reconnected + wired into gate
+                    self.assertTrue(old_bridge.closed)  # type: ignore[union-attr]
+                    self.assertEqual(len(_FakeAutoReijiBridge.instances), 2)
+                    new_bridge = engine._auto_card_bridge
+                    self.assertIsNotNone(new_bridge)
+                    self.assertIsNot(new_bridge, old_bridge)
+                    self.assertFalse(new_bridge.closed)  # type: ignore[union-attr]
+                    self.assertIs(engine.kernel.get_provider("card_bridge"), new_bridge)
+                    self.assertIs(engine.gate._reviewer._card_bridge, new_bridge)
+
+                    # Builtin probes & reconnected bridge work without closed-DB errors
+                    status = engine.status(now_iso="2026-11-29T02:10:00Z")
+                    self.assertEqual(status["intentions_total"], 1)
+                    self.assertTrue(status["card_bridge_connected"])
+                    tick = engine.idle_tick(now_iso="2026-11-29T02:10:00Z", user_state="normal")
+                    self.assertEqual(tick["due_count"], 1)
+                    self.assertEqual(engine.sync_foresight_cards(now_iso="2026-11-29T02:10:00Z"), [])
+
+    def test_status_reads_schema_version_under_db_hub_lock(self) -> None:
+        from contextlib import contextmanager
+        from unittest import mock
+        from rasen_fuukin import engine as engine_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with RasenEngine(home=Path(tmp) / "status_lock_home", load_plugins=False) as engine:
+                lock_depth = 0
+                observed_depths: list[int] = []
+                orig_locked = engine.db_hub.locked
+
+                @contextmanager
+                def _tracked_locked() -> Any:
+                    nonlocal lock_depth
+                    with orig_locked() as conn:
+                        lock_depth += 1
+                        try:
+                            yield conn
+                        finally:
+                            lock_depth -= 1
+
+                orig_get_schema_version = engine_mod.get_schema_version
+
+                def _spy_get_schema_version(conn: Any) -> int:
+                    observed_depths.append(lock_depth)
+                    return orig_get_schema_version(conn)
+
+                engine.db_hub.locked = _tracked_locked  # type: ignore[method-assign]
+                try:
+                    with mock.patch.object(
+                        engine_mod,
+                        "get_schema_version",
+                        side_effect=_spy_get_schema_version,
+                    ):
+                        snapshot = engine.status(now_iso="2026-11-29T02:15:00Z")
+                finally:
+                    engine.db_hub.locked = orig_locked  # type: ignore[method-assign]
+
+                self.assertGreaterEqual(snapshot["schema_version"], 1)
+                self.assertEqual(observed_depths, [1])
 
 
 if __name__ == "__main__":

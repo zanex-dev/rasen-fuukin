@@ -149,9 +149,25 @@ class RasenSQLiteHub:
             else:
                 self._tx_depth = depth
                 if use_savepoint:
-                    conn.execute(f"RELEASE SAVEPOINT {sp_name};")
+                    try:
+                        conn.execute(f"RELEASE SAVEPOINT {sp_name};")
+                    except BaseException:
+                        try:
+                            conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+                            conn.execute(f"RELEASE SAVEPOINT {sp_name};")
+                        except sqlite3.DatabaseError:
+                            pass
+                        raise
                 elif conn.in_transaction:
-                    conn.execute("COMMIT;")
+                    try:
+                        conn.execute("COMMIT;")
+                    except BaseException:
+                        if conn.in_transaction:
+                            try:
+                                conn.execute("ROLLBACK;")
+                            except sqlite3.DatabaseError:
+                                pass
+                        raise
 
     def execute(
         self,

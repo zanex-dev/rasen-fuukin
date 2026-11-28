@@ -673,80 +673,83 @@ class TestShinobuBidirectionalBridge(unittest.TestCase):
                 engine.close()
 
     def test_get_engine_prefer_global_home_and_sibling_reiji_db(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+        import os
 
-            # 1) prefer_global_home=True skips kernel.home/rasen_fuukin
-            kernel_global = _MockShinobuKernel(home=root / "k_global")
-            plugin_global = create_plugin(load_plugins=False, prefer_global_home=True)
-            with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
-                plugin_global.get_engine(kernel_global)
-                mock_engine_cls.assert_called_once()
-                self.assertIsNone(mock_engine_cls.call_args.kwargs["home"])
-                self.assertIsNone(mock_engine_cls.call_args.kwargs["card_bridge"])
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RASEN_FUUKIN_HOME", None)
+            os.environ.pop("SHINOBU_ISOLATED_PLUGIN_HOMES", None)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
 
-            # 2) Sibling reiji_maigo.db <= 4096 bytes stays on default global bridge (None)
-            kernel_small = _MockShinobuKernel(home=root / "k_small")
-            small_db = kernel_small.home / "reiji_maigo" / "reiji_maigo.db"
-            small_db.parent.mkdir(parents=True, exist_ok=True)
-            small_db.write_bytes(b"0" * 4096)
-            plugin_small = create_plugin(load_plugins=False)
-            with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
-                plugin_small.get_engine(kernel_small)
-                mock_engine_cls.assert_called_once()
-                self.assertEqual(
-                    mock_engine_cls.call_args.kwargs["home"],
-                    kernel_small.home / "rasen_fuukin",
-                )
-                self.assertIsNone(mock_engine_cls.call_args.kwargs["card_bridge"])
-
-            # 3) Sibling reiji_maigo.db > 4096 bytes binds sibling ReijiCardBridge
-            kernel_large = _MockShinobuKernel(home=root / "k_large")
-            large_db = kernel_large.home / "reiji_maigo" / "reiji_maigo.db"
-            large_db.parent.mkdir(parents=True, exist_ok=True)
-            large_db.write_bytes(b"1" * 4097)
-            plugin_large = create_plugin(load_plugins=False)
-            with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
-                plugin_large.get_engine(kernel_large)
-                mock_engine_cls.assert_called_once()
-                self.assertEqual(
-                    mock_engine_cls.call_args.kwargs["home"],
-                    kernel_large.home / "rasen_fuukin",
-                )
-                bridge = mock_engine_cls.call_args.kwargs["card_bridge"]
-                self.assertIsInstance(bridge, ReijiCardBridge)
-
-            # 4) Production ~/.shinobu defaults to global ~/.rasen_fuukin (home=None)
-            import os
-
-            prod_home = (Path.home() / ".shinobu").resolve()
-            kernel_prod = _MockShinobuKernel(home=prod_home)
-            plugin_prod = create_plugin(load_plugins=False)
-            with patch.dict(
-                os.environ,
-                {"RASEN_FUUKIN_HOME": "", "SHINOBU_ISOLATED_PLUGIN_HOMES": ""},
-                clear=False,
-            ):
+                # 1) prefer_global_home=True skips kernel.home/rasen_fuukin
+                kernel_global = _MockShinobuKernel(home=root / "k_global")
+                plugin_global = create_plugin(load_plugins=False, prefer_global_home=True)
                 with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
-                    plugin_prod.get_engine(kernel_prod)
+                    plugin_global.get_engine(kernel_global)
                     mock_engine_cls.assert_called_once()
                     self.assertIsNone(mock_engine_cls.call_args.kwargs["home"])
                     self.assertIsNone(mock_engine_cls.call_args.kwargs["card_bridge"])
 
-            # 5) SHINOBU_ISOLATED_PLUGIN_HOMES=1 forces isolated dir even under ~/.shinobu
-            plugin_prod_isolated = create_plugin(load_plugins=False)
-            with patch.dict(
-                os.environ,
-                {"RASEN_FUUKIN_HOME": "", "SHINOBU_ISOLATED_PLUGIN_HOMES": "1"},
-                clear=False,
-            ):
+                # 2) Sibling reiji_maigo.db <= 4096 bytes stays on default global bridge (None)
+                kernel_small = _MockShinobuKernel(home=root / "k_small")
+                small_db = kernel_small.home / "reiji_maigo" / "reiji_maigo.db"
+                small_db.parent.mkdir(parents=True, exist_ok=True)
+                small_db.write_bytes(b"0" * 4096)
+                plugin_small = create_plugin(load_plugins=False)
                 with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
-                    plugin_prod_isolated.get_engine(kernel_prod)
+                    plugin_small.get_engine(kernel_small)
                     mock_engine_cls.assert_called_once()
                     self.assertEqual(
                         mock_engine_cls.call_args.kwargs["home"],
-                        prod_home / "rasen_fuukin",
+                        kernel_small.home / "rasen_fuukin",
                     )
+                    self.assertIsNone(mock_engine_cls.call_args.kwargs["card_bridge"])
+
+                # 3) Sibling reiji_maigo.db > 4096 bytes binds sibling ReijiCardBridge
+                kernel_large = _MockShinobuKernel(home=root / "k_large")
+                large_db = kernel_large.home / "reiji_maigo" / "reiji_maigo.db"
+                large_db.parent.mkdir(parents=True, exist_ok=True)
+                large_db.write_bytes(b"1" * 4097)
+                plugin_large = create_plugin(load_plugins=False)
+                with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
+                    plugin_large.get_engine(kernel_large)
+                    mock_engine_cls.assert_called_once()
+                    self.assertEqual(
+                        mock_engine_cls.call_args.kwargs["home"],
+                        kernel_large.home / "rasen_fuukin",
+                    )
+                    bridge = mock_engine_cls.call_args.kwargs["card_bridge"]
+                    self.assertIsInstance(bridge, ReijiCardBridge)
+
+                # 4) Production ~/.shinobu defaults to global ~/.rasen_fuukin (home=None)
+                prod_home = (Path.home() / ".shinobu").resolve()
+                kernel_prod = _MockShinobuKernel(home=prod_home)
+                plugin_prod = create_plugin(load_plugins=False)
+                with patch.dict(
+                    os.environ,
+                    {"RASEN_FUUKIN_HOME": "", "SHINOBU_ISOLATED_PLUGIN_HOMES": ""},
+                    clear=False,
+                ):
+                    with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
+                        plugin_prod.get_engine(kernel_prod)
+                        mock_engine_cls.assert_called_once()
+                        self.assertIsNone(mock_engine_cls.call_args.kwargs["home"])
+                        self.assertIsNone(mock_engine_cls.call_args.kwargs["card_bridge"])
+
+                # 5) SHINOBU_ISOLATED_PLUGIN_HOMES=1 forces isolated dir even under ~/.shinobu
+                plugin_prod_isolated = create_plugin(load_plugins=False)
+                with patch.dict(
+                    os.environ,
+                    {"RASEN_FUUKIN_HOME": "", "SHINOBU_ISOLATED_PLUGIN_HOMES": "1"},
+                    clear=False,
+                ):
+                    with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
+                        plugin_prod_isolated.get_engine(kernel_prod)
+                        mock_engine_cls.assert_called_once()
+                        self.assertEqual(
+                            mock_engine_cls.call_args.kwargs["home"],
+                            prod_home / "rasen_fuukin",
+                        )
 
             # 6) Temporary directory kernel.home remains isolated under kernel.home/rasen_fuukin
             kernel_tmp = _MockShinobuKernel(home=root / "k_isolated_tmp")
@@ -1334,6 +1337,76 @@ class TestReijiBidirectionalBridge(unittest.TestCase):
             finally:
                 if hasattr(reiji_engine, "close") and callable(reiji_engine.close):
                     reiji_engine.close()
+
+
+class TestShinobuPluginEngineLockAndClose(unittest.TestCase):
+    """Verify RLock-guarded lazy engine initialization and closed-plugin non-resurrection."""
+
+    def test_concurrent_get_engine_initializes_single_instance(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin(home=Path(tmp) / "rasen_concurrent", load_plugins=False)
+            created: list[Any] = []
+            barrier = threading.Barrier(4)
+            results: list[Any] = []
+            errors: list[BaseException] = []
+
+            class _SlowDummyEngine:
+                def __init__(self, **_kwargs: Any) -> None:
+                    time.sleep(0.03)
+                    self.closed = False
+                    created.append(self)
+
+                def close(self) -> None:
+                    self.closed = True
+
+            def _worker() -> None:
+                try:
+                    barrier.wait(timeout=3.0)
+                    results.append(plugin.get_engine())
+                except BaseException as exc:  # pragma: no cover - assertion target
+                    errors.append(exc)
+
+            try:
+                with patch("rasen_fuukin.bridges.shinobu.RasenEngine", _SlowDummyEngine):
+                    threads = [threading.Thread(target=_worker) for _ in range(4)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(len(created), 1)
+                self.assertEqual(len(results), 4)
+                self.assertTrue(all(item is created[0] for item in results))
+            finally:
+                plugin.close()
+                if created:
+                    self.assertTrue(created[0].closed)
+
+    def test_close_prevents_resurrecting_engine_from_late_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Closing before any lazy init blocks subsequent get_engine() without constructing RasenEngine
+            plugin_unused = create_plugin(home=Path(tmp) / "unused", load_plugins=False)
+            plugin_unused.close()
+            with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    plugin_unused.get_engine()
+                mock_engine_cls.assert_not_called()
+            self.assertIsNone(plugin_unused._engine)
+
+            # 2) Closing after lazy init shuts down engine and prevents resurrection on late hooks
+            plugin_used = create_plugin(home=Path(tmp) / "used", load_plugins=False, async_ingest=False)
+            engine = plugin_used.get_engine()
+            self.assertIsNotNone(engine)
+            plugin_used.close()
+            self.assertIsNone(plugin_used._engine)
+            with patch("rasen_fuukin.bridges.shinobu.RasenEngine") as mock_engine_cls:
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    plugin_used.get_engine()
+                mock_engine_cls.assert_not_called()
+            self.assertIsNone(plugin_used._engine)
 
 
 if __name__ == "__main__":

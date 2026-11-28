@@ -5,13 +5,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 import hashlib
+import hmac
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Iterator, Mapping
 
 GENESIS_HASH: str = "0" * 64
+_ANCHOR_KEY_DOMAIN: bytes = b"rasen-audit-anchor"
 
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS security_audit_chain (
@@ -24,6 +27,35 @@ CREATE TABLE IF NOT EXISTS security_audit_chain (
     entry_hash TEXT NOT NULL
 )
 """
+
+_CREATE_ANCHOR_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS security_audit_anchor (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    head_seq INTEGER NOT NULL,
+    head_hash TEXT NOT NULL,
+    mac TEXT NOT NULL
+)
+"""
+
+_UPSERT_ANCHOR_SQL = """
+INSERT INTO security_audit_anchor (id, head_seq, head_hash, mac)
+VALUES (1, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    head_seq = excluded.head_seq,
+    head_hash = excluded.head_hash,
+    mac = excluded.mac
+"""
+
+
+def derive_audit_anchor_key(master_key: bytes) -> bytes:
+    """Derive domain-separated HMAC key for audit chain anchoring."""
+    return hmac.new(bytes(master_key), _ANCHOR_KEY_DOMAIN, hashlib.sha256).digest()
+
+
+def compute_anchor_mac(anchor_key: bytes, head_seq: int, head_hash: str) -> str:
+    """Compute HMAC-SHA256 over the audit chain head anchor ``seq|hash``."""
+    msg = f"{head_seq}|{head_hash}".encode("utf-8")
+    return hmac.new(anchor_key, msg, hashlib.sha256).hexdigest()
 
 
 def compute_entry_hash(
@@ -59,16 +91,28 @@ class AuditChainLedger:
         db_path: Path | str,
         *,
         hub: "RasenSQLiteHub | None" = None,
+        vault: Any = None,
+        vault_path: Path | str | None = None,
+        anchor_key: bytes | None = None,
     ) -> None:
         self._hub = hub
         self._mem_conn: sqlite3.Connection | None = None
+        self._vault = vault
+        self._vault_path: Path | None = Path(vault_path) if vault_path is not None else None
+        self._explicit_anchor_key: bytes | None = (
+            bytes(anchor_key) if anchor_key is not None else None
+        )
+        self._vault_key_cache: tuple[str, int, int, bytes] | None = None
+        self._allow_legacy_anchor_migration: bool = False
 
         if self._hub is not None:
             self._is_memory = bool(getattr(self._hub, "is_memory", False))
             self._db_path = Path(str(self._hub.db_path))
             self._lock = self._hub.lock
             with self._hub.transaction() as conn:
+                self._allow_legacy_anchor_migration = self._detect_legacy_unanchored(conn)
                 conn.execute(_CREATE_TABLE_SQL)
+                conn.execute(_CREATE_ANCHOR_TABLE_SQL)
         else:
             raw_path = str(db_path)
             if not raw_path.strip():
@@ -88,7 +132,150 @@ class AuditChainLedger:
                 )
 
             with self._connection() as conn:
+                self._allow_legacy_anchor_migration = self._detect_legacy_unanchored(conn)
                 conn.execute(_CREATE_TABLE_SQL)
+                conn.execute(_CREATE_ANCHOR_TABLE_SQL)
+
+    def _sidecar_path(self) -> Path | None:
+        if self._is_memory:
+            return None
+        return Path(f"{self._db_path}.audit_anchor")
+
+    def _detect_legacy_unanchored(self, conn: sqlite3.Connection) -> bool:
+        anchor_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'security_audit_anchor'"
+        ).fetchone()
+        if anchor_tbl is not None:
+            return False
+        chain_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'security_audit_chain'"
+        ).fetchone()
+        if chain_tbl is None:
+            return False
+        has_rows = conn.execute(
+            "SELECT 1 FROM security_audit_chain LIMIT 1"
+        ).fetchone()
+        if has_rows is None:
+            return False
+        sidecar = self._sidecar_path()
+        if sidecar is not None and sidecar.exists():
+            return False
+        return True
+
+    def _write_sidecar_anchor(self, head_seq: int, head_hash: str, mac: str) -> None:
+        sidecar = self._sidecar_path()
+        if sidecar is None:
+            return
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        payload = (
+            json.dumps(
+                {"head_seq": int(head_seq), "head_hash": str(head_hash), "mac": str(mac)},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            )
+            + "\n"
+        ).encode("utf-8")
+        tmp_path = sidecar.with_name(
+            f".{sidecar.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, sidecar)
+            try:
+                os.chmod(sidecar, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _read_sidecar_anchor(self) -> tuple[str, tuple[int, str, str] | None]:
+        sidecar = self._sidecar_path()
+        if sidecar is None or not sidecar.exists():
+            return "missing", None
+        try:
+            raw = sidecar.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return "corrupt", None
+        if not isinstance(parsed, dict):
+            return "corrupt", None
+        head_seq = parsed.get("head_seq")
+        head_hash = parsed.get("head_hash")
+        mac = parsed.get("mac")
+        if (
+            not isinstance(head_seq, int)
+            or isinstance(head_seq, bool)
+            or not isinstance(head_hash, str)
+            or not isinstance(mac, str)
+        ):
+            return "corrupt", None
+        return "ok", (head_seq, head_hash, mac)
+
+    def _resolve_anchor_key(self) -> bytes | None:
+        """Resolve derived HMAC anchor key from vault if available, else None."""
+        if self._explicit_anchor_key is not None:
+            return self._explicit_anchor_key
+
+        if self._vault is not None:
+            master_key = self._vault.get_or_create_master_key()
+            return derive_audit_anchor_key(master_key)
+
+        from rasen_fuukin.security.vault import (
+            DEFAULT_VAULT_FILENAME,
+            SecretVault,
+            _HEX_64_RE,
+            _MASTER_KEY_FIELD,
+        )
+
+        if self._vault_path is not None:
+            master_key = SecretVault(self._vault_path).get_or_create_master_key()
+            return derive_audit_anchor_key(master_key)
+
+        if self._is_memory:
+            return None
+
+        candidate = self._db_path.parent / DEFAULT_VAULT_FILENAME
+        if not candidate.exists():
+            return None
+
+        try:
+            st = candidate.stat()
+        except OSError:
+            return None
+
+        cache = self._vault_key_cache
+        cand_key = str(candidate)
+        if cache is not None and cache[0] == cand_key and cache[1] == st.st_mtime_ns and cache[2] == st.st_size:
+            return cache[3]
+
+        vault = SecretVault(candidate)
+        data = vault.load(strict=True)
+        existing = data.get(_MASTER_KEY_FIELD)
+        if isinstance(existing, str) and _HEX_64_RE.fullmatch(existing):
+            master_key = bytes.fromhex(existing)
+        else:
+            master_key = vault.get_or_create_master_key()
+            try:
+                st = candidate.stat()
+            except OSError:
+                pass
+        derived = derive_audit_anchor_key(master_key)
+        self._vault_key_cache = (cand_key, st.st_mtime_ns, st.st_size, derived)
+        return derived
 
     @property
     def db_path(self) -> Path:
@@ -140,6 +327,7 @@ class AuditChainLedger:
 
         canonical_json = _canonical_detail_json(detail)
         detail_copy = copy.deepcopy(dict(detail))
+        anchor_key = self._resolve_anchor_key()
 
         if self._hub is not None:
             with self._hub.transaction() as conn:
@@ -170,6 +358,15 @@ class AuditChainLedger:
                     """,
                     (seq, prev_hash, action, subject_id, canonical_json, now_iso, entry_hash),
                 )
+                mac = (
+                    compute_anchor_mac(anchor_key, seq, entry_hash)
+                    if anchor_key is not None
+                    else ""
+                )
+                conn.execute(_UPSERT_ANCHOR_SQL, (seq, entry_hash, mac))
+                if anchor_key is not None and not self._is_memory:
+                    self._write_sidecar_anchor(seq, entry_hash, mac)
+                self._allow_legacy_anchor_migration = False
         else:
             with self._lock:
                 with self._connection() as conn:
@@ -202,10 +399,19 @@ class AuditChainLedger:
                             """,
                             (seq, prev_hash, action, subject_id, canonical_json, now_iso, entry_hash),
                         )
+                        mac = (
+                            compute_anchor_mac(anchor_key, seq, entry_hash)
+                            if anchor_key is not None
+                            else ""
+                        )
+                        conn.execute(_UPSERT_ANCHOR_SQL, (seq, entry_hash, mac))
                         conn.execute("COMMIT")
                     except Exception:
                         conn.execute("ROLLBACK")
                         raise
+                if anchor_key is not None and not self._is_memory:
+                    self._write_sidecar_anchor(seq, entry_hash, mac)
+                self._allow_legacy_anchor_migration = False
 
         return {
             "seq": seq,
@@ -218,8 +424,28 @@ class AuditChainLedger:
             "entry_hash": entry_hash,
         }
 
+    def _write_anchor(self, head_seq: int, head_hash: str, mac: str) -> None:
+        if self._hub is not None:
+            with self._hub.transaction() as conn:
+                conn.execute(_CREATE_ANCHOR_TABLE_SQL)
+                conn.execute(_UPSERT_ANCHOR_SQL, (head_seq, head_hash, mac))
+        else:
+            with self._lock:
+                with self._connection() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        conn.execute(_CREATE_ANCHOR_TABLE_SQL)
+                        conn.execute(_UPSERT_ANCHOR_SQL, (head_seq, head_hash, mac))
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+
     def verify_chain(self) -> dict[str, Any]:
-        """Verify continuity and SHA-256 seals across all audit entries."""
+        """Verify continuity, SHA-256 seals, and head HMAC anchor across all audit entries."""
+        anchor_key = self._resolve_anchor_key()
+        anchored = anchor_key is not None
+
         with self._lock:
             with self._connection() as conn:
                 rows = conn.execute(
@@ -229,6 +455,17 @@ class AuditChainLedger:
                     ORDER BY seq ASC
                     """
                 ).fetchall()
+                try:
+                    anchor_row = conn.execute(
+                        "SELECT head_seq, head_hash, mac FROM security_audit_anchor WHERE id = 1"
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    anchor_row = None
+            sidecar_state, sidecar_data = (
+                self._read_sidecar_anchor()
+                if (anchor_key is not None and not self._is_memory)
+                else ("unused", None)
+            )
 
         expected_prev = GENESIS_HASH
         checked = 0
@@ -236,11 +473,11 @@ class AuditChainLedger:
             seq, prev_hash, action, subject_id, detail_json, now_iso, entry_hash = row
             expected_seq = idx + 1
             if seq != expected_seq:
-                return {"ok": False, "checked": checked, "broken_seq": expected_seq}
+                return {"ok": False, "checked": checked, "broken_seq": expected_seq, "anchored": anchored}
 
             checked += 1
             if prev_hash != expected_prev:
-                return {"ok": False, "checked": checked, "broken_seq": seq}
+                return {"ok": False, "checked": checked, "broken_seq": seq, "anchored": anchored}
 
             expected_hash = compute_entry_hash(
                 seq=seq,
@@ -251,11 +488,97 @@ class AuditChainLedger:
                 now_iso=now_iso,
             )
             if entry_hash != expected_hash:
-                return {"ok": False, "checked": checked, "broken_seq": seq}
+                return {"ok": False, "checked": checked, "broken_seq": seq, "anchored": anchored}
 
             expected_prev = entry_hash
 
-        return {"ok": True, "checked": checked, "broken_seq": None}
+        actual_seq = int(rows[-1][0]) if rows else 0
+        actual_hash = str(rows[-1][6]) if rows else GENESIS_HASH
+
+        if anchor_row is None:
+            if rows:
+                if self._allow_legacy_anchor_migration:
+                    self._allow_legacy_anchor_migration = False
+                    mac = (
+                        compute_anchor_mac(anchor_key, actual_seq, actual_hash)
+                        if anchor_key is not None
+                        else ""
+                    )
+                    self._write_anchor(actual_seq, actual_hash, mac)
+                    if anchor_key is not None and not self._is_memory:
+                        self._write_sidecar_anchor(actual_seq, actual_hash, mac)
+                    return {"ok": True, "checked": checked, "broken_seq": None, "anchored": anchored}
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "broken_seq": actual_seq,
+                    "reason": "anchor_mismatch",
+                    "anchored": anchored,
+                }
+            if anchor_key is not None and not self._is_memory and sidecar_state != "missing":
+                broken = (
+                    sidecar_data[0]
+                    if sidecar_state == "ok" and sidecar_data is not None
+                    else 0
+                )
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "broken_seq": broken,
+                    "reason": "anchor_mismatch",
+                    "anchored": True,
+                }
+            return {"ok": True, "checked": checked, "broken_seq": None, "anchored": anchored}
+
+        anchor_seq = int(anchor_row[0])
+        anchor_hash = str(anchor_row[1])
+        anchor_mac = str(anchor_row[2])
+
+        if anchor_seq != actual_seq or anchor_hash != actual_hash:
+            return {
+                "ok": False,
+                "checked": checked,
+                "broken_seq": anchor_seq,
+                "reason": "anchor_mismatch",
+                "anchored": anchored,
+            }
+
+        if anchor_key is not None:
+            expected_mac = compute_anchor_mac(anchor_key, actual_seq, actual_hash)
+            if not anchor_mac or not hmac.compare_digest(expected_mac, anchor_mac):
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "broken_seq": anchor_seq,
+                    "reason": "anchor_mismatch",
+                    "anchored": True,
+                }
+            if not self._is_memory:
+                if sidecar_state != "ok" or sidecar_data is None:
+                    return {
+                        "ok": False,
+                        "checked": checked,
+                        "broken_seq": actual_seq,
+                        "reason": "anchor_mismatch",
+                        "anchored": True,
+                    }
+                sc_seq, sc_hash, sc_mac = sidecar_data
+                if (
+                    sc_seq != actual_seq
+                    or sc_hash != actual_hash
+                    or not sc_mac
+                    or not hmac.compare_digest(expected_mac, sc_mac)
+                ):
+                    return {
+                        "ok": False,
+                        "checked": checked,
+                        "broken_seq": sc_seq,
+                        "reason": "anchor_mismatch",
+                        "anchored": True,
+                    }
+            return {"ok": True, "checked": checked, "broken_seq": None, "anchored": True}
+
+        return {"ok": True, "checked": checked, "broken_seq": None, "anchored": False}
 
     def list_entries(self, *, limit: int | None = None) -> list[dict[str, Any]]:
         """Return ordered audit records for inspection."""

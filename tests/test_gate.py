@@ -472,5 +472,69 @@ class TestMGRRelevanceGuard(unittest.TestCase):
         self.assertEqual(review.matched_card_id, "card-tag-hit")
 
 
+class TestDeferredBudgetCommit(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmpdir.name) / "gate_deferred.sqlite3"
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_evaluate_commit_budget_false_defers_spend_until_commit_interruption(self) -> None:
+        gate = VoICalibrationGate(self.db_path, max_daily_budget=1)
+        try:
+            intent = _make_intent(intent_id="int-defer", urgency=0.9)
+            briefing = _make_briefing(intent_id="int-defer", estimated_voi=0.9)
+            ts = "2026-11-29T02:00:00Z"
+
+            decision = gate.evaluate(
+                intent,
+                briefing,
+                now_iso=ts,
+                user_state="normal",
+                commit_budget=False,
+            )
+            self.assertEqual(decision.outcome, "break_seal")
+            self.assertEqual(gate.remaining_budget(ts), 1)
+            self.assertEqual(gate.list_interruptions(), [])
+
+            # Re-evaluating with commit_budget=False still sees full remaining budget
+            decision2 = gate.evaluate(
+                intent,
+                briefing,
+                now_iso=ts,
+                user_state="normal",
+                commit_budget=False,
+            )
+            self.assertEqual(decision2.outcome, "break_seal")
+            self.assertEqual(gate.remaining_budget(ts), 1)
+
+            # Atomic commit consumes the single budget unit
+            self.assertTrue(
+                gate.commit_interruption(intent, decision, now_iso=ts, user_state="normal")
+            )
+            self.assertEqual(gate.remaining_budget(ts), 0)
+            self.assertEqual(len(gate.list_interruptions()), 1)
+
+            # Second commit returns False without inserting duplicate log rows
+            self.assertFalse(
+                gate.commit_interruption(intent, decision, now_iso=ts, user_state="normal")
+            )
+            self.assertEqual(len(gate.list_interruptions()), 1)
+
+            # Subsequent evaluation degrades to whisper_pool once budget is exhausted
+            degraded = gate.evaluate(
+                intent,
+                briefing,
+                now_iso=ts,
+                user_state="normal",
+                commit_budget=False,
+            )
+            self.assertEqual(degraded.outcome, "whisper_pool")
+            self.assertEqual(degraded.reason, "budget_exhausted_whisper_pool")
+        finally:
+            gate.close()
+
+
 if __name__ == "__main__":
     unittest.main()

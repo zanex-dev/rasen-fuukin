@@ -7,29 +7,91 @@ import math
 import re
 import struct
 from typing import Sequence
+import unicodedata
 
-_MIXED_SEGMENT_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+|[A-Za-z0-9]+")
+_KANA_VOICE_MARKS: frozenset[str] = frozenset(("\u3099", "\u309a"))
+_CJK_RANGES: tuple[tuple[int, int], ...] = (
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xF900, 0xFAFF),
+    (0x20000, 0x2EBEF),
+)
+_KANA_RANGES: tuple[tuple[int, int], ...] = (
+    (0x3041, 0x3096),
+    (0x309D, 0x309F),
+    (0x30A1, 0x30FA),
+    (0x30FC, 0x30FF),
+    (0x31F0, 0x31FF),
+)
+
+
+def _in_ranges(codepoint: int, ranges: tuple[tuple[int, int], ...]) -> bool:
+    for low, high in ranges:
+        if low <= codepoint <= high:
+            return True
+    return False
+
+
+def _fold_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    filtered = "".join(
+        ch
+        for ch in decomposed
+        if unicodedata.category(ch) != "Mn" or ch in _KANA_VOICE_MARKS
+    )
+    return unicodedata.normalize("NFC", filtered)
+
+
+def _char_bucket(ch: str) -> str:
+    cp = ord(ch)
+    if _in_ranges(cp, _CJK_RANGES):
+        return "cjk"
+    if _in_ranges(cp, _KANA_RANGES):
+        return "kana"
+    if ch.isalnum():
+        return "word"
+    return "sep"
+
+
+def _emit_segment(tokens: list[str], kind: str, buf: list[str]) -> None:
+    if not buf:
+        return
+    segment = "".join(buf)
+    if kind in ("cjk", "kana"):
+        if len(segment) == 1:
+            tokens.append(segment)
+        else:
+            for idx in range(len(segment) - 1):
+                tokens.append(segment[idx : idx + 2])
+    elif kind == "word":
+        tokens.append(segment.lower())
+    buf.clear()
 
 
 def tokenize_mixed(text: str) -> list[str]:
-    """Tokenize mixed CJK/Latin text using contiguous CJK bigrams, single-char fallback, and lowercase ASCII terms."""
+    """Tokenize mixed Unicode text with NFKD accent folding, CJK/Kana bigrams, and lowercase Unicode words."""
     if not isinstance(text, str):
         raise TypeError("text must be a string")
     if not text or not text.strip():
         return []
 
+    folded = _fold_accents(text)
     tokens: list[str] = []
-    for match in _MIXED_SEGMENT_RE.finditer(text):
-        segment = match.group(0)
-        first_char = segment[0]
-        if "\u3400" <= first_char <= "\u9fff":
-            if len(segment) == 1:
-                tokens.append(segment)
-            else:
-                for idx in range(len(segment) - 1):
-                    tokens.append(segment[idx : idx + 2])
-        else:
-            tokens.append(segment.lower())
+    cur_kind = "sep"
+    buf: list[str] = []
+
+    for ch in folded:
+        kind = _char_bucket(ch)
+        if kind == "sep":
+            _emit_segment(tokens, cur_kind, buf)
+            cur_kind = "sep"
+            continue
+        if kind != cur_kind:
+            _emit_segment(tokens, cur_kind, buf)
+            cur_kind = kind
+        buf.append(ch)
+
+    _emit_segment(tokens, cur_kind, buf)
     return tokens
 
 

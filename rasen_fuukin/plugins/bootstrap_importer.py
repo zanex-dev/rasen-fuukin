@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -88,17 +88,22 @@ _USER_ROLE_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-_FINGERPRINT_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS rasen_import_fingerprints (
-    fingerprint TEXT PRIMARY KEY,
-    source_kind TEXT NOT NULL,
-    source_ref TEXT NOT NULL,
-    imported_at TEXT NOT NULL
-);
+_FINGERPRINT_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS rasen_import_fingerprints (
+        fingerprint TEXT PRIMARY KEY,
+        source_kind TEXT NOT NULL,
+        source_ref TEXT NOT NULL,
+        imported_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_rasen_import_fingerprints_source
+        ON rasen_import_fingerprints(source_kind, source_ref)
+    """,
+)
 
-CREATE INDEX IF NOT EXISTS idx_rasen_import_fingerprints_source
-    ON rasen_import_fingerprints(source_kind, source_ref);
-"""
+_FINGERPRINT_SCHEMA_SQL = ";\n".join(stmt.strip() for stmt in _FINGERPRINT_SCHEMA_STATEMENTS) + ";\n"
 
 __all__ = [
     "PLUGIN_NAME",
@@ -117,6 +122,28 @@ def _utc_now_iso() -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+def _normalize_turn_iso(raw_ts: str | None, fallback_iso: str) -> str:
+    """Validate an imported turn timestamp, falling back to ``fallback_iso`` on bad ISO-8601."""
+    if not isinstance(raw_ts, str):
+        return fallback_iso
+    text = raw_ts.strip()
+    if not text:
+        return fallback_iso
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return fallback_iso
+    if parsed.tzinfo is None:
+        return (
+            parsed.replace(tzinfo=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    return text
 
 
 def _is_binary_media_path(path: Path) -> bool:
@@ -373,6 +400,19 @@ class RasenBootstrapImporter:
         self._fallback_mem_conn: sqlite3.Connection | None = None
         self._ensure_fingerprint_table()
 
+    def _resolve_db_hub(self) -> Any | None:
+        cylinder = getattr(self._engine, "cylinder", None)
+        for candidate in (
+            getattr(self._engine, "db_hub", None),
+            getattr(self._engine, "_db_hub", None),
+            getattr(cylinder, "db_hub", None) if cylinder is not None else None,
+            getattr(cylinder, "_db_hub", None) if cylinder is not None else None,
+            getattr(cylinder, "_hub", None) if cylinder is not None else None,
+        ):
+            if candidate is not None and callable(getattr(candidate, "transaction", None)):
+                return candidate
+        return None
+
     def _resolve_shared_conn(self) -> sqlite3.Connection | None:
         cylinder = getattr(self._engine, "cylinder", None)
         conn = getattr(cylinder, "_conn", None) if cylinder is not None else None
@@ -386,9 +426,36 @@ class RasenBootstrapImporter:
     @contextmanager
     def _fingerprint_conn(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            hub = self._resolve_db_hub()
+            if hub is not None:
+                with hub.transaction() as conn:
+                    yield conn
+                return
+
             shared = self._resolve_shared_conn()
             if shared is not None:
-                yield shared
+                cylinder = getattr(self._engine, "cylinder", None)
+                ext_lock = (
+                    getattr(cylinder, "_lock", None)
+                    or getattr(cylinder, "lock", None)
+                    or getattr(self._engine, "_lock", None)
+                    or getattr(self._engine, "lock", None)
+                )
+                lock_ctx = ext_lock if ext_lock is not None else nullcontext()
+                with lock_ctx:
+                    if shared.in_transaction:
+                        shared.execute("SAVEPOINT rasen_import_fp")
+                        try:
+                            yield shared
+                        except BaseException:
+                            shared.execute("ROLLBACK TO SAVEPOINT rasen_import_fp")
+                            shared.execute("RELEASE SAVEPOINT rasen_import_fp")
+                            raise
+                        else:
+                            shared.execute("RELEASE SAVEPOINT rasen_import_fp")
+                    else:
+                        with shared:
+                            yield shared
                 return
 
             raw_db_path = getattr(self._engine, "db_path", None)
@@ -403,7 +470,8 @@ class RasenBootstrapImporter:
                     try:
                         conn.execute("PRAGMA busy_timeout = 5000")
                         conn.execute("PRAGMA journal_mode = WAL")
-                        yield conn
+                        with conn:
+                            yield conn
                     finally:
                         conn.close()
                     return
@@ -413,12 +481,13 @@ class RasenBootstrapImporter:
                     ":memory:", check_same_thread=False
                 )
                 self._fallback_mem_conn.row_factory = sqlite3.Row
-            yield self._fallback_mem_conn
+            with self._fallback_mem_conn:
+                yield self._fallback_mem_conn
 
     def _ensure_fingerprint_table(self) -> None:
         with self._fingerprint_conn() as conn:
-            conn.executescript(_FINGERPRINT_SCHEMA_SQL)
-            conn.commit()
+            for stmt in _FINGERPRINT_SCHEMA_STATEMENTS:
+                conn.execute(stmt)
 
     def _has_fingerprint(self, fingerprint: str) -> bool:
         with self._fingerprint_conn() as conn:
@@ -445,7 +514,6 @@ class RasenBootstrapImporter:
                 """,
                 (fingerprint, source_kind, source_ref, imported_at),
             )
-            conn.commit()
 
     def _collect_safe_files(
         self,
@@ -791,14 +859,25 @@ class RasenBootstrapImporter:
                     skipped_duplicates += 1
                     continue
 
-                effective_ts = turn_ts or ts
-                report = self._engine.ingest_turn(
-                    content,
-                    now_iso=effective_ts,
-                    origin_trust=origin_trust,
-                    auto_compile=auto_compile,
-                    domain=domain,
-                )
+                effective_ts = _normalize_turn_iso(turn_ts, ts)
+                try:
+                    report = self._engine.ingest_turn(
+                        content,
+                        now_iso=effective_ts,
+                        origin_trust=origin_trust,
+                        auto_compile=auto_compile,
+                        domain=domain,
+                    )
+                except ValueError:
+                    if effective_ts == ts:
+                        raise
+                    report = self._engine.ingest_turn(
+                        content,
+                        now_iso=ts,
+                        origin_trust=origin_trust,
+                        auto_compile=auto_compile,
+                        domain=domain,
+                    )
                 self._record_fingerprint(
                     fingerprint,
                     "transcript_jsonl",

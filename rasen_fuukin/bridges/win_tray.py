@@ -379,6 +379,8 @@ class RasenWinTray:
         user32.DefWindowProcW.restype = ctypes.c_ssize_t
         user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
         user32.RegisterClassW.restype = wintypes.ATOM
+        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        user32.UnregisterClassW.restype = wintypes.BOOL
         user32.CreateWindowExW.argtypes = [
             wintypes.DWORD,
             wintypes.LPCWSTR,
@@ -531,53 +533,65 @@ class RasenWinTray:
         wc.lpfnWndProc = self._wndproc_ref  # type: ignore[assignment]
         wc.hInstance = hinst
         wc.lpszClassName = self.class_name
-        user32.RegisterClassW(ctypes.byref(wc))
-
-        hwnd = user32.CreateWindowExW(
-            0,
-            self.class_name,
-            f"{self.class_name}_Host",
-            0,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            hinst,
-            None,
-        )
-        if not hwnd:
-            self._started.set()
-            return
+        atom = user32.RegisterClassW(ctypes.byref(wc))
+        if not atom:
+            if ctypes.get_last_error() != 1410:  # ERROR_CLASS_ALREADY_EXISTS
+                self._wndproc_ref = None
+                self._started.set()
+                return
 
         hicon = 0
-        if self.ico_path:
-            cx = max(16, int(user32.GetSystemMetrics(SM_CXSMICON) or 16))
-            cy = max(16, int(user32.GetSystemMetrics(SM_CYSMICON) or 16))
-            hicon = int(user32.LoadImageW(None, self.ico_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE) or 0)
-            if hicon:
-                self._owns_icon = True
-        if not hicon:
-            hicon = int(user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wintypes.LPCWSTR)) or 0)
+        try:
+            hwnd = user32.CreateWindowExW(
+                0,
+                self.class_name,
+                f"{self.class_name}_Host",
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            if not hwnd:
+                self._started.set()
+                return
 
-        with self._lock:
-            self._hwnd = int(hwnd)
-            self._hicon = int(hicon)
-            self._active = _add_tray_icon()
-        self._started.set()
+            if self.ico_path:
+                cx = max(16, int(user32.GetSystemMetrics(SM_CXSMICON) or 16))
+                cy = max(16, int(user32.GetSystemMetrics(SM_CYSMICON) or 16))
+                hicon = int(user32.LoadImageW(None, self.ico_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE) or 0)
+                if hicon:
+                    self._owns_icon = True
+            if not hicon:
+                hicon = int(user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wintypes.LPCWSTR)) or 0)
 
-        msg = wintypes.MSG()
-        while int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0)) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+            with self._lock:
+                self._hwnd = int(hwnd)
+                self._hicon = int(hicon)
+                self._active = _add_tray_icon()
+            self._started.set()
 
-        with self._lock:
-            self._active = False
-            self._hwnd = 0
-        if self._owns_icon and hicon:
-            user32.DestroyIcon(hicon)
-            self._owns_icon = False
+            msg = wintypes.MSG()
+            while int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0)) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            with self._lock:
+                self._active = False
+                self._hwnd = 0
+            if self._owns_icon and hicon:
+                user32.DestroyIcon(hicon)
+                self._owns_icon = False
+            try:
+                user32.UnregisterClassW(self.class_name, hinst)
+            except Exception:
+                pass
+            self._wndproc_ref = None
+            self._started.set()
 
 
 class RasenTrayController:
@@ -689,6 +703,10 @@ class RasenTrayController:
             sink = self._sink
         started = sink.start()
         if not started and not self._headless:
+            try:
+                sink.stop()
+            except Exception:
+                pass
             fallback = HeadlessTraySink(tooltip=self._effective_tooltip(), max_balloons=self._max_history)
             fallback.start()
             with self._lock:

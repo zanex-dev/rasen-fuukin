@@ -70,13 +70,13 @@ class _RecordingCardBridge:
 
 class TestV050TrueWiringGate(unittest.TestCase):
     def test_v050_version_8_plugins_dual_mode_and_banner_assets(self) -> None:
-        self.assertEqual(rasen_fuukin.__version__, "0.5.1")
-        self.assertEqual(ENGINE_VERSION, "0.5.1")
-        self.assertEqual(SERVER_VERSION, "0.5.1")
+        self.assertEqual(rasen_fuukin.__version__, "0.6.0")
+        self.assertEqual(ENGINE_VERSION, "0.6.0")
+        self.assertEqual(SERVER_VERSION, "0.6.0")
 
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = pyproject["project"]
-        self.assertEqual(project["version"], "0.5.1")
+        self.assertEqual(project["version"], "0.6.0")
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(
             set(project["entry-points"]["rasen_fuukin.plugins"].keys()),
@@ -666,13 +666,13 @@ class TestV050TrueWiringGate(unittest.TestCase):
             code, out, err = _run_cli(["--home", tmp, "--db", str(db_file), "--json", "migrate", "--status"])
             self.assertEqual(code, 0, err)
             st = json.loads(out)
-            self.assertEqual(st["current_version"], 2)
+            self.assertEqual(st["current_version"], CURRENT_SCHEMA_VERSION)
             self.assertTrue(st["up_to_date"])
 
             code, out, err = _run_cli(["--home", tmp, "--db", str(db_file), "--json", "migrate"])
             self.assertEqual(code, 0, err)
             mig = json.loads(out)
-            self.assertEqual(mig["current_version"], 2)
+            self.assertEqual(mig["current_version"], CURRENT_SCHEMA_VERSION)
             self.assertEqual(mig["applied"], [])
 
     def test_hybrid_matcher_end_to_end_and_cli_import(self) -> None:

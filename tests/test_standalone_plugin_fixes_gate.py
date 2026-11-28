@@ -398,14 +398,16 @@ class TestStandalonePluginFixesGate(unittest.TestCase):
         from pathlib import Path
         from rasen_fuukin.engine import RasenEngine
 
-        script_path = (
-            Path(__file__).resolve().parents[2]
-            / ".agents"
-            / "plugins"
-            / "rasen-fuukin"
-            / "scripts"
-            / "agy_stop_ingest.py"
-        )
+        script_path = Path.home() / ".gemini" / "config" / "plugins" / "rasen-fuukin" / "scripts" / "agy_stop_ingest.py"
+        if not script_path.is_file():
+            script_path = (
+                Path(__file__).resolve().parents[2]
+                / ".agents"
+                / "plugins"
+                / "rasen-fuukin"
+                / "scripts"
+                / "agy_stop_ingest.py"
+            )
         if not script_path.is_file():
             self.skipTest(f"stop hook script not found at {script_path}")
 
@@ -531,14 +533,16 @@ class TestStandalonePluginFixesGate(unittest.TestCase):
         from unittest.mock import patch
         from rasen_fuukin.engine import RasenEngine
 
-        script_path = (
-            Path(__file__).resolve().parents[2]
-            / ".agents"
-            / "plugins"
-            / "rasen-fuukin"
-            / "scripts"
-            / "agy_stop_ingest.py"
-        )
+        script_path = Path.home() / ".gemini" / "config" / "plugins" / "rasen-fuukin" / "scripts" / "agy_stop_ingest.py"
+        if not script_path.is_file():
+            script_path = (
+                Path(__file__).resolve().parents[2]
+                / ".agents"
+                / "plugins"
+                / "rasen-fuukin"
+                / "scripts"
+                / "agy_stop_ingest.py"
+            )
         if not script_path.is_file():
             self.skipTest(f"stop hook script not found at {script_path}")
 

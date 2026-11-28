@@ -252,11 +252,14 @@ class TestAuditChainLedger(unittest.TestCase):
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     ).fetchall()
                 ]
-            self.assertEqual(tables, ["security_audit_chain"])
+            self.assertEqual(
+                sorted(tables),
+                ["security_audit_anchor", "security_audit_chain"],
+            )
 
             self.assertEqual(
                 ledger.verify_chain(),
-                {"ok": True, "checked": 0, "broken_seq": None},
+                {"ok": True, "checked": 0, "broken_seq": None, "anchored": False},
             )
 
             e1 = ledger.append(
@@ -306,7 +309,7 @@ class TestAuditChainLedger(unittest.TestCase):
             reopened = AuditChainLedger(db_path)
             self.assertEqual(
                 reopened.verify_chain(),
-                {"ok": True, "checked": 3, "broken_seq": None},
+                {"ok": True, "checked": 3, "broken_seq": None, "anchored": False},
             )
             self.assertEqual(len(reopened.list_entries()), 3)
 
@@ -331,7 +334,7 @@ class TestAuditChainLedger(unittest.TestCase):
                 conn.commit()
             self.assertEqual(
                 ledger.verify_chain(),
-                {"ok": False, "checked": 2, "broken_seq": 2},
+                {"ok": False, "checked": 2, "broken_seq": 2, "anchored": False},
             )
 
             # 2) Even if attacker re-hashes row 2, row 3's prev_hash catches the fork.
@@ -355,7 +358,7 @@ class TestAuditChainLedger(unittest.TestCase):
                 conn.commit()
             self.assertEqual(
                 ledger.verify_chain(),
-                {"ok": False, "checked": 3, "broken_seq": 3},
+                {"ok": False, "checked": 3, "broken_seq": 3, "anchored": False},
             )
 
             # 3) Deleting middle row breaks sequence continuity at seq=2.
@@ -364,7 +367,7 @@ class TestAuditChainLedger(unittest.TestCase):
                 conn.commit()
             self.assertEqual(
                 ledger.verify_chain(),
-                {"ok": False, "checked": 1, "broken_seq": 2},
+                {"ok": False, "checked": 1, "broken_seq": 2, "anchored": False},
             )
 
     def test_in_memory_ledger_works(self) -> None:
@@ -373,7 +376,7 @@ class TestAuditChainLedger(unittest.TestCase):
             ledger.append("boot", "system", {"ok": True}, now_iso="2026-11-28T14:40:00+08:00")
             self.assertEqual(
                 ledger.verify_chain(),
-                {"ok": True, "checked": 1, "broken_seq": None},
+                {"ok": True, "checked": 1, "broken_seq": None, "anchored": False},
             )
         finally:
             ledger.close()

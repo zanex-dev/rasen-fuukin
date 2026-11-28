@@ -967,14 +967,22 @@ def _resolve_time_expression(
         if _valid_ymd(year, month, day):
             hour_s = match.group("hour")
             minute_s = match.group("minute")
-            if hour_s is not None:
-                start_dt = datetime(year, month, day, int(hour_s), int(minute_s), tzinfo=tz)
-                end_dt = start_dt + timedelta(hours=2)
+            try:
+                if hour_s is not None:
+                    hour = int(hour_s)
+                    minute = int(minute_s)
+                    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                        raise ValueError(f"invalid clock time: {hour}:{minute}")
+                    start_dt = datetime(year, month, day, hour, minute, tzinfo=tz)
+                    end_dt = start_dt + timedelta(hours=2)
+                else:
+                    start_dt = datetime(year, month, day, 9, 0, tzinfo=tz)
+                    end_dt = datetime(year, month, day, 23, 59, 59, tzinfo=tz)
+            except (ValueError, OverflowError):
+                pass
             else:
-                start_dt = datetime(year, month, day, 9, 0, tzinfo=tz)
-                end_dt = datetime(year, month, day, 23, 59, 59, tzinfo=tz)
-            remainder = _remove_span(clause, match.span())
-            return match.group(0), start_dt, end_dt, 0.65, remainder
+                remainder = _remove_span(clause, match.span())
+                return match.group(0), start_dt, end_dt, 0.65, remainder
 
     # 2. Chinese explicit month/day (e.g. 12月1日 / 2026年12月1日下午3点)
     match = _ZH_DATE_RE.search(clause)
@@ -985,18 +993,22 @@ def _resolve_time_expression(
         if not match.group("year") and (month, day) < (now_dt.month, now_dt.day):
             year += 1
         if _valid_ymd(year, month, day):
-            start_dt, end_dt = _apply_zh_clock(
-                year,
-                month,
-                day,
-                tz,
-                match.group("period"),
-                match.group("hour"),
-                match.group("minute"),
-                match.group("half"),
-            )
-            remainder = _remove_span(clause, match.span())
-            return match.group(0), start_dt, end_dt, 0.65, remainder
+            try:
+                start_dt, end_dt = _apply_zh_clock(
+                    year,
+                    month,
+                    day,
+                    tz,
+                    match.group("period"),
+                    match.group("hour"),
+                    match.group("minute"),
+                    match.group("half"),
+                )
+            except (ValueError, OverflowError):
+                pass
+            else:
+                remainder = _remove_span(clause, match.span())
+                return match.group(0), start_dt, end_dt, 0.65, remainder
 
     # 3. English explicit month/day (e.g. Dec 1 / December 1, 2026)
     match = _EN_MONTH_DATE_RE.search(clause)
@@ -1015,63 +1027,79 @@ def _resolve_time_expression(
     # 4. English relative duration ("in 2 hours", "in 30 mins", "in 3 days")
     match = _EN_IN_DURATION_RE.search(clause)
     if match:
-        amount_raw = match.group("amount").lower()
-        if amount_raw.startswith("half"):
-            amount = 0.5
-        elif amount_raw in ("a", "an"):
-            amount = 1.0
+        try:
+            amount_raw = match.group("amount").lower()
+            if amount_raw.startswith("half"):
+                amount = 0.5
+            elif amount_raw in ("a", "an"):
+                amount = 1.0
+            else:
+                amount = float(amount_raw)
+            delta = _duration_to_timedelta(amount, match.group("unit").lower())
+            start_dt = now_dt + delta
+            window = max(timedelta(hours=1), min(delta, timedelta(hours=24)))
+            end_dt = start_dt + window
+        except (OverflowError, ValueError):
+            pass
         else:
-            amount = float(amount_raw)
-        delta = _duration_to_timedelta(amount, match.group("unit").lower())
-        start_dt = now_dt + delta
-        window = max(timedelta(hours=1), min(delta, timedelta(hours=24)))
-        end_dt = start_dt + window
-        urgency = 0.8 if delta <= timedelta(hours=4) else 0.65
-        remainder = _remove_span(clause, match.span())
-        return match.group(0), start_dt, end_dt, urgency, remainder
+            urgency = 0.8 if delta <= timedelta(hours=4) else 0.65
+            remainder = _remove_span(clause, match.span())
+            return match.group(0), start_dt, end_dt, urgency, remainder
 
     # 5. Chinese relative duration ("2小时后", "半小时后", "三天后")
     match = _ZH_AFTER_DURATION_RE.search(clause)
     if match:
-        amount_raw = match.group("amount")
-        amount = _ZH_NUM_MAP.get(amount_raw, float(amount_raw))
-        delta = _zh_duration_to_timedelta(amount, match.group("unit"))
-        start_dt = now_dt + delta
-        window = max(timedelta(hours=1), min(delta, timedelta(hours=24)))
-        end_dt = start_dt + window
-        urgency = 0.8 if delta <= timedelta(hours=4) else 0.65
-        remainder = _remove_span(clause, match.span())
-        return match.group(0), start_dt, end_dt, urgency, remainder
+        try:
+            amount_raw = match.group("amount")
+            amount = _ZH_NUM_MAP.get(amount_raw, float(amount_raw))
+            delta = _zh_duration_to_timedelta(amount, match.group("unit"))
+            start_dt = now_dt + delta
+            window = max(timedelta(hours=1), min(delta, timedelta(hours=24)))
+            end_dt = start_dt + window
+        except (OverflowError, ValueError):
+            pass
+        else:
+            urgency = 0.8 if delta <= timedelta(hours=4) else 0.65
+            remainder = _remove_span(clause, match.span())
+            return match.group(0), start_dt, end_dt, urgency, remainder
 
     # 6. Chinese named relative windows ("明天", "周末", "下周三", "今晚")
     match = _ZH_NAMED_TIME_RE.search(clause)
     if match:
         base = match.group("base")
-        start_dt, end_dt, urgency = _resolve_zh_named_window(
-            base=base,
-            now_dt=now_dt,
-            period=match.group("period"),
-            hour_s=match.group("hour"),
-            minute_s=match.group("minute"),
-            half_s=match.group("half"),
-        )
-        remainder = _remove_span(clause, match.span())
-        return match.group(0), start_dt, end_dt, urgency, remainder
+        try:
+            start_dt, end_dt, urgency = _resolve_zh_named_window(
+                base=base,
+                now_dt=now_dt,
+                period=match.group("period"),
+                hour_s=match.group("hour"),
+                minute_s=match.group("minute"),
+                half_s=match.group("half"),
+            )
+        except (ValueError, OverflowError):
+            pass
+        else:
+            remainder = _remove_span(clause, match.span())
+            return match.group(0), start_dt, end_dt, urgency, remainder
 
     # 7. English named relative windows ("tomorrow", "weekend", "next week", "tonight")
     match = _EN_NAMED_TIME_RE.search(clause)
     if match:
         base = re.sub(r"\s+", " ", match.group("base").lower()).strip()
-        start_dt, end_dt, urgency = _resolve_en_named_window(
-            base=base,
-            now_dt=now_dt,
-            period=match.group("period"),
-            hour_s=match.group("hour"),
-            minute_s=match.group("minute"),
-            ampm=match.group("ampm"),
-        )
-        remainder = _remove_span(clause, match.span())
-        return match.group(0), start_dt, end_dt, urgency, remainder
+        try:
+            start_dt, end_dt, urgency = _resolve_en_named_window(
+                base=base,
+                now_dt=now_dt,
+                period=match.group("period"),
+                hour_s=match.group("hour"),
+                minute_s=match.group("minute"),
+                ampm=match.group("ampm"),
+            )
+        except (ValueError, OverflowError):
+            pass
+        else:
+            remainder = _remove_span(clause, match.span())
+            return match.group(0), start_dt, end_dt, urgency, remainder
 
     return None
 
@@ -1080,24 +1108,31 @@ def _valid_ymd(year: int, month: int, day: int) -> bool:
     return 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]
 
 
+_MAX_RELATIVE_DAYS = 3650
+
+
 def _duration_to_timedelta(amount: float, unit: str) -> timedelta:
+    if amount != amount or amount < 0 or amount == float("inf"):
+        raise ValueError(f"invalid relative duration amount: {amount}")
     if unit.startswith("min"):
-        return timedelta(minutes=amount)
+        return timedelta(minutes=min(amount, _MAX_RELATIVE_DAYS * 24 * 60))
     if unit.startswith(("hour", "hr")):
-        return timedelta(hours=amount)
+        return timedelta(hours=min(amount, _MAX_RELATIVE_DAYS * 24))
     if unit.startswith("day"):
-        return timedelta(days=amount)
-    return timedelta(weeks=amount)
+        return timedelta(days=min(amount, _MAX_RELATIVE_DAYS))
+    return timedelta(weeks=min(amount, _MAX_RELATIVE_DAYS / 7))
 
 
 def _zh_duration_to_timedelta(amount: float, unit: str) -> timedelta:
+    if amount != amount or amount < 0 or amount == float("inf"):
+        raise ValueError(f"invalid relative duration amount: {amount}")
     if unit == "分钟":
-        return timedelta(minutes=amount)
+        return timedelta(minutes=min(amount, _MAX_RELATIVE_DAYS * 24 * 60))
     if unit in ("小时", "个小时"):
-        return timedelta(hours=amount)
+        return timedelta(hours=min(amount, _MAX_RELATIVE_DAYS * 24))
     if unit == "天":
-        return timedelta(days=amount)
-    return timedelta(weeks=amount)
+        return timedelta(days=min(amount, _MAX_RELATIVE_DAYS))
+    return timedelta(weeks=min(amount, _MAX_RELATIVE_DAYS / 7))
 
 
 def _apply_zh_clock(
@@ -1115,7 +1150,8 @@ def _apply_zh_clock(
         minute = 30 if half_s else (int(minute_s) if minute_s else 0)
         if period in ("下午", "晚上") and 1 <= hour <= 11:
             hour += 12
-        hour = min(max(hour, 0), 23)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError(f"invalid clock time: {hour}:{minute}")
         start_dt = datetime(year, month, day, hour, minute, tzinfo=tz)
         return start_dt, start_dt + timedelta(hours=2)
 
@@ -1217,7 +1253,8 @@ def _resolve_en_named_window(
                     hour += 12
                 elif ap == "am" and hour == 12:
                     hour = 0
-            hour = min(max(hour, 0), 23)
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise ValueError(f"invalid clock time: {hour}:{minute}")
             s = datetime(target.year, target.month, target.day, hour, minute, tzinfo=tz)
             return s, s + timedelta(hours=2)
         if period:

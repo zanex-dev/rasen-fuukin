@@ -361,21 +361,46 @@ def _execute_engine_step(
         try:
             _run_on(worker)
         finally:
-            close_worker = getattr(worker, "close", None)
-            if callable(close_worker):
-                try:
-                    close_worker()
-                except Exception:
-                    pass
-            else:
-                for attr in ("cylinder", "reservoir", "gate", "audit_ledger"):
-                    component = getattr(worker, attr, None)
-                    close_fn = getattr(component, "close", None)
-                    if callable(close_fn):
-                        try:
-                            close_fn()
-                        except Exception:
-                            pass
+            parent_shared_ids = {
+                id(getattr(engine, shared_attr, None))
+                for shared_attr in (
+                    "db_hub",
+                    "cylinder",
+                    "reservoir",
+                    "gate",
+                    "audit_ledger",
+                    "kernel",
+                    "card_bridge",
+                    "sandbox",
+                    "picker",
+                    "trust_guard",
+                    "circuit_breaker",
+                    "presence",
+                    "vault",
+                    "seals",
+                    "action_gate",
+                    "roi",
+                    "epoch_vault",
+                    "thermal_radar",
+                    "tray_controller",
+                )
+                if getattr(engine, shared_attr, None) is not None
+            }
+            closed_ids: set[int] = set()
+            for attr in ("cylinder", "reservoir", "gate", "audit_ledger", "db_hub"):
+                component = getattr(worker, attr, None)
+                if component is None:
+                    continue
+                comp_id = id(component)
+                if comp_id in parent_shared_ids or comp_id in closed_ids:
+                    continue
+                close_fn = getattr(component, "close", None)
+                if callable(close_fn):
+                    closed_ids.add(comp_id)
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     if dispatch_lock is not None and hasattr(dispatch_lock, "__enter__"):
         with dispatch_lock:
@@ -556,7 +581,7 @@ class RasenDaemonRunner:
         with self._state_lock:
             if self._thread is not None and not self._thread.is_alive():
                 self._thread = None
-            if self._instance_lock is not None:
+            if self._thread is None and self._instance_lock is not None:
                 self._instance_lock.release()
 
     def __enter__(self) -> RasenDaemonRunner:

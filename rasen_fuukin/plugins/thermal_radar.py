@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import errno
 import json
@@ -10,8 +11,10 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
+import uuid
 
 TAIL_READ_BYTES: int = 16 * 1024
 HOT_GRACE_SEC: float = 5.0
@@ -417,12 +420,96 @@ def _build_cliff_alert(estimated_tokens: int) -> dict[str, Any] | None:
     }
 
 
+_CURSOR_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_CURSOR_THREAD_LOCKS_GUARD = threading.Lock()
+_CURSOR_LOCK_TIMEOUT_SEC: float = 5.0
+
+
+def _get_cursor_thread_lock(lock_path: Path) -> threading.RLock:
+    key = os.path.normcase(str(lock_path.resolve()))
+    with _CURSOR_THREAD_LOCKS_GUARD:
+        lock = _CURSOR_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CURSOR_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _cursor_file_lock(
+    cursor_path: Path,
+    *,
+    timeout_sec: float = _CURSOR_LOCK_TIMEOUT_SEC,
+) -> Iterator[None]:
+    """Acquire both process-local thread lock and cross-process file lock for cursor JSON."""
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = cursor_path.parent / f".{cursor_path.name}.lock"
+    thread_lock = _get_cursor_thread_lock(lock_path)
+    with thread_lock:
+        fh = lock_path.open("a+b")
+        locked = False
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            deadline = time.monotonic() + max(0.1, float(timeout_sec))
+            if sys.platform == "win32":
+                import msvcrt
+
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring cursor lock: {lock_path}"
+                            )
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring cursor lock: {lock_path}"
+                            )
+                        time.sleep(0.01)
+            yield
+        finally:
+            if locked:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 def _atomic_write_json(target_path: Path, payload: Mapping[str, Any]) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     rendered = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target_path.parent),
-        prefix=f".{target_path.name}.",
+        prefix=f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.",
         suffix=".tmp",
     )
     tmp_path = Path(tmp_name)
@@ -431,7 +518,18 @@ def _atomic_write_json(target_path: Path, payload: Mapping[str, Any]) -> None:
             handle.write(rendered)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target_path)
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target_path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 4:
+                    time.sleep(0.01 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -459,7 +557,7 @@ class ThermalRadar:
     def _cursor_key(self, path: Path) -> str:
         return os.path.normcase(str(path.resolve()))
 
-    def _load_cursors(self) -> dict[str, dict[str, Any]]:
+    def _load_cursors_unlocked(self) -> dict[str, dict[str, Any]]:
         if not self.cursor_path.exists():
             return {}
         try:
@@ -480,13 +578,44 @@ class ThermalRadar:
             }
         return {}
 
-    def _save_cursors(self, cursors: Mapping[str, Mapping[str, Any]]) -> None:
+    def _load_cursors(self) -> dict[str, dict[str, Any]]:
+        with _cursor_file_lock(self.cursor_path):
+            return self._load_cursors_unlocked()
+
+    def _save_cursors_unlocked(self, cursors: Mapping[str, Mapping[str, Any]]) -> None:
         payload = {
             "version": 1,
             "updated_at": round(self._now(), 3),
             "cursors": {str(k): dict(v) for k, v in cursors.items()},
         }
         _atomic_write_json(self.cursor_path, payload)
+
+    def _save_cursors(self, cursors: Mapping[str, Mapping[str, Any]]) -> None:
+        with _cursor_file_lock(self.cursor_path):
+            merged = self._load_cursors_unlocked()
+            for k, v in cursors.items():
+                merged[str(k)] = dict(v)
+            self._save_cursors_unlocked(merged)
+
+    def _update_cursor_entry(
+        self,
+        key: str,
+        entry: Mapping[str, Any],
+        *,
+        preserve_existing_offset: bool = False,
+    ) -> None:
+        with _cursor_file_lock(self.cursor_path):
+            disk_cursors = self._load_cursors_unlocked()
+            k = str(key)
+            updated = dict(disk_cursors.get(k, {}))
+            if preserve_existing_offset and "offset" in updated:
+                existing_offset = updated["offset"]
+                updated.update(dict(entry))
+                updated["offset"] = existing_offset
+            else:
+                updated.update(dict(entry))
+            disk_cursors[k] = updated
+            self._save_cursors_unlocked(disk_cursors)
 
     def get_cursor(self, path: Path | str) -> dict[str, Any]:
         """Return persisted cursor metadata for ``path`` (empty dict if unseen)."""
@@ -564,8 +693,11 @@ class ThermalRadar:
                     "cliff_critical": cliff_critical,
                 }
             )
-            cursors[cursor_key] = updated_cursor
-            self._save_cursors(cursors)
+            self._update_cursor_entry(
+                cursor_key,
+                updated_cursor,
+                preserve_existing_offset=True,
+            )
 
         if cliff_critical:
             recommended_action = "HANDOFF_IMMEDIATELY"
@@ -715,23 +847,42 @@ class ThermalRadar:
                 "ingest_result": None,
             }
 
-        delta_text = raw_delta.decode("utf-8", errors="replace")
+        last_nl = raw_delta.rfind(b"\n")
+        if last_nl < 0:
+            return {
+                **base_result,
+                "synced": False,
+                "skipped_hot": False,
+                "skipped_warm": False,
+                "reason": "incomplete_line",
+                "previous_offset": prev_offset,
+                "new_offset": read_offset,
+                "bytes_read": 0,
+                "lines_synced": 0,
+                "cursor_reset": cursor_reset,
+                "ingest_result": None,
+            }
+
+        complete_bytes = raw_delta[: last_nl + 1]
+        delta_text = complete_bytes.decode("utf-8", errors="replace")
         line_count = len([ln for ln in delta_text.splitlines() if ln.strip()])
         ingest_result = ingest_fn(delta_text)
 
-        new_offset = read_offset + len(raw_delta)
-        cursors[key] = {
-            "path": str(target.resolve()),
-            "offset": new_offset,
-            "file_size": actual_size,
-            "mtime_epoch": probe["mtime_epoch"],
-            "last_sync_epoch": round(self._now(now_epoch), 3),
-            "thermal_state": state,
-            "estimated_tokens": probe["estimated_tokens"],
-            "cliff_warning": probe["cliff_warning"],
-            "cliff_critical": probe["cliff_critical"],
-        }
-        self._save_cursors(cursors)
+        new_offset = read_offset + len(complete_bytes)
+        self._update_cursor_entry(
+            key,
+            {
+                "path": str(target.resolve()),
+                "offset": new_offset,
+                "file_size": actual_size,
+                "mtime_epoch": probe["mtime_epoch"],
+                "last_sync_epoch": round(self._now(now_epoch), 3),
+                "thermal_state": state,
+                "estimated_tokens": probe["estimated_tokens"],
+                "cliff_warning": probe["cliff_warning"],
+                "cliff_critical": probe["cliff_critical"],
+            },
+        )
 
         return {
             **base_result,
@@ -741,7 +892,7 @@ class ThermalRadar:
             "reason": "synced",
             "previous_offset": prev_offset,
             "new_offset": new_offset,
-            "bytes_read": len(raw_delta),
+            "bytes_read": len(complete_bytes),
             "lines_synced": line_count,
             "cursor_reset": cursor_reset,
             "ingest_result": ingest_result,

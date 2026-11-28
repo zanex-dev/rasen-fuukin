@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 from typing import Any, Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from rasen_fuukin.core.contracts import (
     INTENTION_STATUSES,
@@ -27,8 +28,14 @@ from rasen_fuukin.storage import RasenSQLiteHub
 _ACTIVE_PIN_STATUSES: tuple[str, ...] = ("formed", "watching")
 _CANCELLABLE_STATUSES: tuple[str, ...] = ("formed", "watching", "staged")
 _TERMINAL_STATUSES: frozenset[str] = frozenset(("enacted", "self_cancelled", "expired"))
+TERMINAL_STATUSES: frozenset[str] = _TERMINAL_STATUSES
 _STATUS_SET: frozenset[str] = frozenset(INTENTION_STATUSES)
 _WHITESPACE_RE = re.compile(r"\s+")
+_TIME_WINDOW_TS_KEYS: tuple[str, ...] = ("at", "start", "after", "due_at", "end", "before")
+_EVENT_CUE_MATCH_MODES: frozenset[str] = frozenset(("exact", "prefix", "contains", "substring"))
+_STATE_DELTA_OPS: frozenset[str] = frozenset(
+    ("equals", "eq", "not_equals", "ne", "gt", "gte", "lt", "lte", "contains", "changed")
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS intentions (
@@ -105,6 +112,183 @@ def _parse_iso(value: str) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _parse_iso_preserve_tz(value: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("ISO timestamp must be a non-empty string")
+    normalized = value.strip()
+    if normalized.endswith("Z") or normalized.endswith("z"):
+        normalized = normalized[:-1] + "+00:00"
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+_OFFSET_TZ_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
+
+
+def _parse_cron_tz(tz_value: Any) -> str | timezone | ZoneInfo:
+    if not isinstance(tz_value, str) or not tz_value.strip():
+        raise ValueError(f"Invalid cron timezone: {tz_value!r}")
+    tz_str = tz_value.strip()
+    lower = tz_str.lower()
+    if lower == "local":
+        return "local"
+    if lower in ("utc", "z"):
+        return timezone.utc
+    offset_match = _OFFSET_TZ_RE.match(tz_str)
+    if offset_match:
+        sign = 1 if offset_match.group(1) == "+" else -1
+        hours = int(offset_match.group(2))
+        minutes = int(offset_match.group(3))
+        if hours > 23 or minutes > 59:
+            raise ValueError(f"Invalid cron timezone offset: {tz_value!r}")
+        return timezone(timedelta(hours=sign * hours, minutes=sign * minutes))
+    try:
+        return ZoneInfo(tz_str)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Invalid cron timezone: {tz_value!r}") from exc
+
+
+def _resolve_cron_dt(base_dt: datetime, pred: Mapping[str, Any]) -> datetime:
+    tz_raw = pred.get("tz", pred.get("timezone"))
+    if tz_raw is None or (isinstance(tz_raw, str) and not tz_raw.strip()):
+        return base_dt
+    parsed_tz = _parse_cron_tz(tz_raw)
+    if parsed_tz == "local":
+        return base_dt.astimezone()
+    return base_dt.astimezone(parsed_tz)
+
+
+def _parse_cron_field(
+    field: str,
+    min_val: int,
+    max_val: int,
+    *,
+    allow_seven_as_zero: bool = False,
+) -> frozenset[int]:
+    if not field:
+        raise ValueError("Empty cron field")
+    hi_limit = 7 if allow_seven_as_zero else max_val
+    values: set[int] = set()
+    for part in field.split(","):
+        if not part:
+            raise ValueError(f"Empty cron segment in field {field!r}")
+        if "/" in part:
+            pieces = part.split("/")
+            if len(pieces) != 2 or not pieces[1].isdigit():
+                raise ValueError(f"Invalid cron step in field {field!r}")
+            base = pieces[0]
+            step = int(pieces[1])
+            if step <= 0:
+                raise ValueError(f"Cron step must be positive in field {field!r}")
+        else:
+            base = part
+            step = 1
+
+        if base == "*":
+            start, end = min_val, max_val
+        elif "-" in base:
+            bounds = base.split("-")
+            if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+                raise ValueError(f"Invalid cron range in field {field!r}")
+            start, end = int(bounds[0]), int(bounds[1])
+            if start < min_val or end > hi_limit or start > end:
+                raise ValueError(f"Cron range out of bounds in field {field!r}")
+        else:
+            if not base.isdigit():
+                raise ValueError(f"Invalid cron token in field {field!r}")
+            num = int(base)
+            if num < min_val or num > hi_limit:
+                raise ValueError(f"Cron value out of bounds in field {field!r}")
+            start = num
+            end = max_val if "/" in part else num
+
+        for val in range(start, end + 1, step):
+            values.add(0 if (allow_seven_as_zero and val == 7) else val)
+
+    if not values:
+        raise ValueError(f"Cron field {field!r} resolved to empty set")
+    return frozenset(values)
+
+
+def _parse_cron_expr(
+    expr: str,
+) -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[int], frozenset[int], bool, bool]:
+    if not isinstance(expr, str) or not expr.strip():
+        raise ValueError("Cron expression must be a non-empty string")
+    fields = expr.strip().split()
+    if len(fields) != 5:
+        raise ValueError(f"Cron expression must have exactly 5 fields: {expr!r}")
+    minutes = _parse_cron_field(fields[0], 0, 59)
+    hours = _parse_cron_field(fields[1], 0, 23)
+    doms = _parse_cron_field(fields[2], 1, 31)
+    months = _parse_cron_field(fields[3], 1, 12)
+    dows = _parse_cron_field(fields[4], 0, 6, allow_seven_as_zero=True)
+    return minutes, hours, doms, months, dows, fields[2] == "*", fields[4] == "*"
+
+
+def _cron_matches(expr: str, dt_local: datetime) -> bool:
+    """Match a 5-field cron expression against dt_local at minute granularity."""
+    minutes, hours, doms, months, dows, dom_wild, dow_wild = _parse_cron_expr(expr)
+    if dt_local.minute not in minutes or dt_local.hour not in hours or dt_local.month not in months:
+        return False
+    cron_dow = (dt_local.weekday() + 1) % 7
+    dom_ok = dt_local.day in doms
+    dow_ok = cron_dow in dows
+    if not dom_wild and not dow_wild:
+        return dom_ok or dow_ok
+    return dom_ok and dow_ok
+
+
+def validate_pin(pin: TriggerPin) -> None:
+    """Pre-validate TriggerPin timestamps and predicate mode/operator whitelists."""
+    if not isinstance(pin, TriggerPin):
+        raise TypeError("pin must be a TriggerPin instance")
+    if pin.not_before is not None:
+        _parse_iso(pin.not_before)
+    if pin.expires_at is not None:
+        _parse_iso(pin.expires_at)
+
+    pred = pin.predicate
+    if not isinstance(pred, Mapping):
+        raise ValueError("pin.predicate must be a mapping")
+
+    if pin.kind == "time_window":
+        for key in _TIME_WINDOW_TS_KEYS:
+            if key in pred and pred[key] is not None:
+                _parse_iso(pred[key])
+        if "cron" in pred and pred["cron"] is not None:
+            _parse_cron_expr(pred["cron"])
+        for tz_key in ("tz", "timezone"):
+            if tz_key in pred and pred[tz_key] is not None and not (
+                isinstance(pred[tz_key], str) and not pred[tz_key].strip()
+            ):
+                _parse_cron_tz(pred[tz_key])
+    elif pin.kind == "event_cue":
+        for key in ("match", "mode"):
+            if key in pred and pred[key] is not None:
+                raw_mode = pred[key]
+                if not isinstance(raw_mode, str):
+                    raise ValueError(f"Unsupported event_cue {key} mode: {raw_mode!r}")
+                mode = raw_mode.strip().lower()
+                if mode not in _EVENT_CUE_MATCH_MODES:
+                    raise ValueError(f"Unsupported event_cue match mode: {mode!r}")
+        for key in ("all_of", "any_of", "keywords"):
+            if key in pred and pred[key] is not None:
+                val = pred[key]
+                if isinstance(val, (str, bytes)) or not isinstance(val, Iterable):
+                    raise ValueError(f"event_cue {key!r} must be an iterable of phrases")
+    elif pin.kind == "state_delta":
+        if "op" in pred and pred["op"] is not None:
+            raw_op = pred["op"]
+            if not isinstance(raw_op, str):
+                raise ValueError(f"Unsupported state_delta operator: {raw_op!r}")
+            op = raw_op.strip().lower()
+            if op not in _STATE_DELTA_OPS:
+                raise ValueError(f"Unsupported state_delta operator: {op!r}")
 
 
 def _try_parse_iso(value: str) -> datetime | None:
@@ -240,10 +424,15 @@ class IntentionCylinder:
             ),
         )
 
+    @staticmethod
+    def validate_pin(pin: TriggerPin) -> None:
+        validate_pin(pin)
+
     def upsert(
         self,
         intent: TypedIntention,
         embedding: Sequence[float] | None = None,
+        allow_reopen: bool = False,
     ) -> TypedIntention:
         if not isinstance(intent, TypedIntention):
             raise TypeError("intent must be a TypedIntention instance")
@@ -257,6 +446,15 @@ class IntentionCylinder:
                 "SELECT status, embedding_blob, embedding_dim FROM intentions WHERE intent_id = ?",
                 (intent.intent_id,),
             ).fetchone()
+
+            if (
+                existing is not None
+                and existing["status"] in _TERMINAL_STATUSES
+                and not allow_reopen
+            ):
+                stored = self.get(intent.intent_id)
+                assert stored is not None
+                return stored
 
             if embedding is not None:
                 blob = pack_f32_vector(embedding)
@@ -508,7 +706,13 @@ class IntentionCylinder:
         assert updated is not None
         return updated
 
-    def _eval_time_window(self, pin: TriggerPin, now_dt: datetime) -> bool:
+    def _eval_time_window(
+        self,
+        pin: TriggerPin,
+        now_dt: datetime,
+        *,
+        cron_dt: datetime | None = None,
+    ) -> bool:
         pred = pin.predicate
         start_raw = pred.get("start") or pred.get("after") or pred.get("at") or pred.get("due_at")
         end_raw = pred.get("end") or pred.get("before")
@@ -522,6 +726,17 @@ class IntentionCylinder:
             has_bound = True
             if now_dt > _parse_iso(str(end_raw)):
                 return False
+
+        cron_raw = pred.get("cron")
+        if cron_raw is not None:
+            eval_dt = _resolve_cron_dt(cron_dt if cron_dt is not None else now_dt, pred)
+            if not _cron_matches(cron_raw, eval_dt):
+                return False
+            if not has_bound:
+                if pin.not_before is not None and now_dt < _parse_iso(pin.not_before):
+                    return False
+                return True
+
         if has_bound:
             return True
 
@@ -662,6 +877,26 @@ class IntentionCylinder:
             return bool(pred.get("trigger_on_first", False))
         raise ValueError(f"Unsupported state_delta operator: {op!r}")
 
+    @staticmethod
+    def _resolve_repeat_cooldown_sec(
+        predicate: Mapping[str, Any],
+        default: float = 3600.0,
+    ) -> float:
+        raw: Any = None
+        for key in ("cooldown_sec", "cooldown_seconds", "repeat_cooldown_sec"):
+            if key in predicate and predicate[key] is not None:
+                raw = predicate[key]
+                break
+        if raw is None or isinstance(raw, bool):
+            return default
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return default
+        if value != value or value == float("inf") or value <= 0.0:
+            return default
+        return value
+
     def evaluate_due_pins(
         self,
         now_iso: str,
@@ -671,6 +906,7 @@ class IntentionCylinder:
         probe_targets: Iterable[str] = (),
     ) -> list[TypedIntention]:
         now_dt = _parse_iso(now_iso)
+        cron_now_dt = _parse_iso_preserve_tz(now_iso)
         probe_target_set = frozenset(probe_targets)
         due_intentions: list[TypedIntention] = []
         with self._hub.transaction():
@@ -683,40 +919,84 @@ class IntentionCylinder:
             ).fetchall()
 
             for row in rows:
-                intent = self._row_to_intention(row)
-                pin = intent.pin
+                row_intent_id = str(row["intent_id"])
+                row_status = str(row["status"])
+                intent: TypedIntention | None = None
+                try:
+                    intent = self._row_to_intention(row)
+                    pin = intent.pin
 
-                if pin.expires_at is not None and now_dt >= _parse_iso(pin.expires_at):
-                    self._conn.execute(
-                        "UPDATE intentions SET status = 'expired', updated_at = ? WHERE intent_id = ?",
-                        (now_iso, intent.intent_id),
-                    )
-                    self._log_transition(
-                        intent.intent_id,
-                        intent.status,
-                        "expired",
-                        "pin_expired",
-                        now_iso,
-                        detail={"expires_at": pin.expires_at},
-                    )
-                    continue
+                    if pin.expires_at is not None and now_dt >= _parse_iso(pin.expires_at):
+                        self._conn.execute(
+                            "UPDATE intentions SET status = 'expired', updated_at = ? WHERE intent_id = ?",
+                            (now_iso, intent.intent_id),
+                        )
+                        self._log_transition(
+                            intent.intent_id,
+                            intent.status,
+                            "expired",
+                            "pin_expired",
+                            now_iso,
+                            detail={"expires_at": pin.expires_at},
+                        )
+                        continue
 
-                if pin.not_before is not None and now_dt < _parse_iso(pin.not_before):
-                    continue
+                    validate_pin(pin)
 
-                matched = False
-                if pin.kind == "time_window":
-                    matched = self._eval_time_window(pin, now_dt)
-                elif pin.kind == "event_cue":
-                    matched = self._eval_event_cue(pin, events)
-                elif pin.kind == "state_delta":
-                    if (
-                        (state_map is None or pin.target not in state_map)
-                        and pin.target in probe_target_set
-                    ):
-                        matched = True
+                    if pin.not_before is not None and now_dt < _parse_iso(pin.not_before):
+                        continue
+
+                    if row_status == "watching" and bool(pin.predicate.get("repeatable")):
+                        last_fired_raw = str(row["last_fired_at"] or "").strip()
+                        if last_fired_raw:
+                            cooldown_sec = self._resolve_repeat_cooldown_sec(pin.predicate)
+                            try:
+                                last_fired_dt = _parse_iso(last_fired_raw)
+                            except ValueError:
+                                last_fired_dt = None
+                            if (
+                                last_fired_dt is not None
+                                and (now_dt - last_fired_dt).total_seconds() < cooldown_sec
+                            ):
+                                continue
+
+                    matched = False
+                    if pin.kind == "time_window":
+                        matched = self._eval_time_window(pin, now_dt, cron_dt=cron_now_dt)
+                    elif pin.kind == "event_cue":
+                        matched = self._eval_event_cue(pin, events)
+                    elif pin.kind == "state_delta":
+                        if (
+                            (state_map is None or pin.target not in state_map)
+                            and pin.target in probe_target_set
+                        ):
+                            matched = True
+                        else:
+                            matched = self._eval_state_delta(intent.intent_id, pin, state_map, now_iso)
+                except (ValueError, TypeError, KeyError) as exc:
+                    err_detail = {"error_type": type(exc).__name__, "error": str(exc)}
+                    if intent is not None:
+                        self.transition(
+                            intent.intent_id,
+                            "self_cancelled",
+                            "invalid_pin",
+                            now_iso,
+                            detail=err_detail,
+                        )
                     else:
-                        matched = self._eval_state_delta(intent.intent_id, pin, state_map, now_iso)
+                        self._conn.execute(
+                            "UPDATE intentions SET status = 'self_cancelled', updated_at = ? WHERE intent_id = ?",
+                            (now_iso, row_intent_id),
+                        )
+                        self._log_transition(
+                            row_intent_id,
+                            row_status,
+                            "self_cancelled",
+                            "invalid_pin",
+                            now_iso,
+                            detail=err_detail,
+                        )
+                    continue
 
                 if matched:
                     due_intentions.append(intent)

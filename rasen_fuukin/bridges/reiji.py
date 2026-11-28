@@ -205,9 +205,10 @@ class ReijiCardBridge:
 
         if not raw_items and hasattr(engine, "list_cards") and callable(engine.list_cards):
             try:
-                raw_items = list(engine.list_cards(domain=domain))
-            except TypeError:
-                raw_items = list(engine.list_cards())
+                try:
+                    raw_items = list(engine.list_cards(domain=domain))
+                except TypeError:
+                    raw_items = list(engine.list_cards())
             except Exception:
                 raw_items = []
 
@@ -341,24 +342,29 @@ class ReijiCardBridge:
         if engine is None:
             return []
 
+        now_dt = _parse_iso(now_iso) if isinstance(now_iso, str) else None
+        candidate_cards: list[dict[str, Any]] | None = None
+
         if hasattr(engine, "list_foresight_cards") and callable(engine.list_foresight_cards):
             try:
-                direct = engine.list_foresight_cards(now_iso=now_iso)
-            except TypeError:
-                direct = engine.list_foresight_cards()
+                try:
+                    direct = engine.list_foresight_cards(now_iso=now_iso)
+                except TypeError:
+                    direct = engine.list_foresight_cards()
+                if direct is not None:
+                    candidate_cards = [
+                        c
+                        for c in (_card_to_dict(item) for item in direct)
+                        if c is not None
+                    ]
             except Exception:
-                direct = None
-            if direct is not None:
-                return [
-                    c
-                    for c in (_card_to_dict(item) for item in direct)
-                    if c is not None and c.get("foresight_until")
-                ]
+                candidate_cards = None
 
-        now_dt = _parse_iso(now_iso) if isinstance(now_iso, str) else None
-        all_cards = self._fetch_all_cards(engine)
+        if candidate_cards is None:
+            candidate_cards = self._fetch_all_cards(engine)
+
         results: list[dict[str, Any]] = []
-        for card in all_cards:
+        for card in candidate_cards:
             status = str(card.get("status") or "").strip().lower()
             if status in _INACTIVE_CARD_STATUSES:
                 continue

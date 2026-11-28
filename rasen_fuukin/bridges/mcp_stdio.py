@@ -13,8 +13,19 @@ from rasen_fuukin.engine import RasenEngine
 
 MCP_PROTOCOL_VERSION: str = "2024-11-05"
 SERVER_NAME: str = "rasen-fuukin"
-SERVER_VERSION: str = "0.5.1"
+SERVER_VERSION: str = "0.6.0"
 VALID_FRAMINGS: frozenset[str] = frozenset({"auto", "ndjson", "content-length"})
+
+
+MAX_MESSAGE_BYTES: int = 16 * 1024 * 1024
+
+
+class _FramedParseError(ValueError):
+    """Parse error carrying the framing style already detected on the wire."""
+
+    def __init__(self, message: str, *, detected_framing: str) -> None:
+        super().__init__(message)
+        self.detected_framing = detected_framing
 
 
 def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
@@ -48,21 +59,58 @@ def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
             try:
                 content_length = int(length_raw)
             except ValueError as exc:
-                raise ValueError(f"Invalid Content-Length header: {length_raw!r}") from exc
+                raise _FramedParseError(
+                    f"Invalid Content-Length header: {length_raw!r}",
+                    detected_framing="content-length",
+                ) from exc
             if content_length < 0:
-                raise ValueError("Negative Content-Length header")
+                raise _FramedParseError(
+                    "Negative Content-Length header",
+                    detected_framing="content-length",
+                )
+            if content_length > MAX_MESSAGE_BYTES:
+                raise _FramedParseError(
+                    f"Content-Length exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)",
+                    detected_framing="content-length",
+                )
 
             body = stream.read(content_length)
             if len(body) < content_length:
                 raise EOFError("Truncated Content-Length MCP frame")
-            payload = json.loads(body.decode("utf-8"))
+            try:
+                body_text = body.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _FramedParseError(
+                    f"Invalid UTF-8 in Content-Length frame: {exc}",
+                    detected_framing="content-length",
+                ) from exc
+            try:
+                payload = json.loads(body_text)
+            except json.JSONDecodeError as exc:
+                setattr(exc, "detected_framing", "content-length")
+                raise
             if not isinstance(payload, dict):
-                raise ValueError("JSON-RPC payload must be an object")
+                raise _FramedParseError(
+                    "JSON-RPC payload must be an object",
+                    detected_framing="content-length",
+                )
             return payload, "content-length"
 
-        payload = json.loads(stripped)
+        if len(first_line) > MAX_MESSAGE_BYTES:
+            raise _FramedParseError(
+                f"NDJSON line exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)",
+                detected_framing="ndjson",
+            )
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            setattr(exc, "detected_framing", "ndjson")
+            raise
         if not isinstance(payload, dict):
-            raise ValueError("JSON-RPC payload must be an object")
+            raise _FramedParseError(
+                "JSON-RPC payload must be an object",
+                detected_framing="ndjson",
+            )
         return payload, "ndjson"
 
 
@@ -196,13 +244,22 @@ class RasenMCPServer:
         reader: BinaryIO = in_stream if in_stream is not None else sys.stdin.buffer
         writer: BinaryIO = out_stream if out_stream is not None else sys.stdout.buffer
 
+        detected_style: str | None = None
         while True:
             try:
                 message, detected_framing = _read_framed_message(reader)
+                detected_style = detected_framing
             except EOFError:
                 break
             except (ValueError, json.JSONDecodeError) as exc:
-                err_framing = "ndjson" if self.framing == "auto" else self.framing
+                exc_framing = getattr(exc, "detected_framing", None)
+                if isinstance(exc_framing, str):
+                    detected_style = exc_framing
+                err_framing = (
+                    (detected_style or "ndjson")
+                    if self.framing == "auto"
+                    else self.framing
+                )
                 _write_framed_message(
                     writer,
                     self._error(None, -32700, f"Parse error: {exc}"),

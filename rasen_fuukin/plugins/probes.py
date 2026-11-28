@@ -9,11 +9,14 @@ Provides three read-only probes attachable to ``FuzetsuSandbox``:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fnmatch
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import stat
 import threading
 from typing import Any, Mapping
 import urllib.parse
@@ -223,6 +226,96 @@ def _count_checklist_in_text(text: str) -> dict[str, int]:
     }
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x400
+
+
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    """Return True if ``path`` is a symbolic link or Windows reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _reject_symlink_or_reparse_ancestors(path: Path, *, probe_name: str) -> Path:
+    """Reject ``path`` if it or any ancestor component is a symlink or reparse point."""
+    expanded = path.expanduser()
+    candidate = (
+        expanded if expanded.is_absolute() else Path(os.path.abspath(str(expanded)))
+    )
+    for node in (candidate, *candidate.parents):
+        if _is_symlink_or_reparse_point(node):
+            raise PermissionError(
+                f"{probe_name} refuses symlink or reparse point: {node}"
+            )
+    return candidate
+
+
+def _has_relative_symlink_or_reparse(entry: Path, root: Path) -> bool:
+    """Return True if ``entry`` or any intermediate component below ``root`` is a symlink/reparse."""
+    cur = entry
+    while True:
+        if _is_symlink_or_reparse_point(cur):
+            return True
+        if cur == root or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _matches_dir_glob(rel_posix: str, name: str, glob_pattern: str) -> bool:
+    norm_pat = glob_pattern.replace("\\", "/")
+    if "/" not in norm_pat and "**" not in norm_pat:
+        return fnmatch.fnmatch(name, norm_pat)
+    return PurePosixPath(rel_posix).match(norm_pat)
+
+
+def _iter_safe_dir_files(
+    target_path: Path,
+    *,
+    glob_pattern: str,
+    recursive: bool,
+) -> list[Path]:
+    """Enumerate regular files under ``target_path``, strictly skipping symlinks/reparse points."""
+    matched: list[Path] = []
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(target_path, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not _is_symlink_or_reparse_point(base / d)
+            ]
+            for fname in filenames:
+                fp = base / fname
+                if _is_symlink_or_reparse_point(fp):
+                    continue
+                if _has_relative_symlink_or_reparse(fp, target_path):
+                    continue
+                rel_posix = fp.relative_to(target_path).as_posix()
+                if _matches_dir_glob(rel_posix, fname, glob_pattern) and fp.is_file():
+                    matched.append(fp)
+    else:
+        for entry in target_path.glob(glob_pattern):
+            if _has_relative_symlink_or_reparse(entry, target_path):
+                continue
+            if entry.is_file():
+                matched.append(entry)
+
+    return sorted(matched, key=lambda p: p.relative_to(target_path).as_posix())
+
+
 def _inspect_fs_target(
     target_path: Path,
     *,
@@ -230,6 +323,10 @@ def _inspect_fs_target(
     glob_pattern: str = "*",
     recursive: bool = False,
 ) -> dict[str, Any]:
+    if _is_symlink_or_reparse_point(target_path):
+        raise PermissionError(
+            f"fs_snapshot refuses symlink or reparse point: {target_path}"
+        )
     if not target_path.exists():
         return {
             "exists": False,
@@ -262,12 +359,10 @@ def _inspect_fs_target(
         }
 
     if target_path.is_dir():
-        iterator = (
-            target_path.rglob(glob_pattern) if recursive else target_path.glob(glob_pattern)
-        )
-        files = sorted(
-            (p for p in iterator if p.is_file()),
-            key=lambda p: p.relative_to(target_path).as_posix(),
+        files = _iter_safe_dir_files(
+            target_path,
+            glob_pattern=glob_pattern,
+            recursive=recursive,
         )
         manifest: list[dict[str, Any]] = []
         agg_checked = 0
@@ -333,7 +428,14 @@ def make_fs_snapshot_probe(state_cache: ProbeStateCache | None = None):
         recursive = bool(pred.get("recursive", False))
         trigger_on_first = bool(pred.get("trigger_on_first", False))
 
-        resolved_path = Path(raw_path).expanduser().resolve()
+        safe_path = _reject_symlink_or_reparse_ancestors(
+            Path(raw_path), probe_name="fs_snapshot"
+        )
+        resolved_path = safe_path.resolve()
+        if _is_symlink_or_reparse_point(resolved_path):
+            raise PermissionError(
+                f"fs_snapshot refuses symlink or reparse point: {resolved_path}"
+            )
         snapshot = _inspect_fs_target(
             resolved_path,
             mode=mode,
@@ -435,7 +537,14 @@ def make_sqlite_ro_probe(state_cache: ProbeStateCache | None = None):
             raise ValueError("sqlite_ro predicate requires a non-empty 'db_path'")
         cleaned_sql = _validate_sqlite_readonly_query(str(raw_sql or ""))
 
-        resolved_db = Path(raw_db).expanduser().resolve()
+        safe_db = _reject_symlink_or_reparse_ancestors(
+            Path(raw_db), probe_name="sqlite_ro"
+        )
+        resolved_db = safe_db.resolve()
+        if _is_symlink_or_reparse_point(resolved_db):
+            raise PermissionError(
+                f"sqlite_ro refuses symlink or reparse point: {resolved_db}"
+            )
         if not resolved_db.is_file():
             raise FileNotFoundError(f"sqlite_ro database not found: {resolved_db}")
 

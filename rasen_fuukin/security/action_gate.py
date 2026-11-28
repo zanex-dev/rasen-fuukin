@@ -9,6 +9,7 @@ Standard-library only, clean-room implementation for proactive action gating:
 
 from __future__ import annotations
 
+import math
 import re
 import shlex
 import sqlite3
@@ -115,7 +116,8 @@ _PRIVACY_AND_AUTH_MARKERS: tuple[str, ...] = (
     "sudoers.d",
 )
 
-_SHELL_WRITE_OR_CHAIN_RE = re.compile(r"(?:>>?|\|\||&&|\||;|`|\$\(|\r|\n)")
+_SHELL_WRITE_OR_CHAIN_RE = re.compile(r"(?:>>?|[<>]\(|<|\|\||&&?|\||;|`|\$\(|\^[&|<>]|\r|\n)")
+_SHELL_ENV_EXPANSION_RE = re.compile(r"(?:%\w+%|!\w+!)")
 
 _CRITICAL_DELETE_PATHS: frozenset[str] = frozenset(
     {
@@ -157,7 +159,18 @@ _L2_INLINE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|[\s;|&`'\"(])reg(?:\.exe)?\s+"), "registry modification via reg is forbidden"),
     (re.compile(r"(?:^|[\s;|&`'\"(])regedit(?:\.exe)?(?:\s|$)"), "registry editor invocation is forbidden"),
     (re.compile(r"(?:^|[\s;|&`'\"(])net1?(?:\.exe)?\s+(?:user|localgroup|accounts)(?:\s|$)"), "account management via net is forbidden"),
-    (re.compile(r"(?:^|[\s;|&`'\"(])rm\s+[^\n]*-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)\b[^\n]*\s+/(?:\*|\s|$)"), "destructive root deletion is forbidden"),
+    (
+        re.compile(
+            r"(?:^|[\s;|&`'\"(])rm"
+            r"(?=[^\n;|&]*\s(?:-[a-z]*r[a-z]*|--recursive)(?:\s|['\";|&`()]|$))"
+            r"(?=[^\n;|&]*\s(?:-[a-z]*f[a-z]*|--force)(?:\s|['\";|&`()]|$))"
+            r"[^\n;|&]*\s['\"]?"
+            r"(?:/(?:(?:etc|usr|var|boot|bin|sbin|lib|lib64|root|home|sys|proc|dev)(?:/\*?)?|\*)?"
+            r"|[a-z]:[\\/]windows(?:[\\/]system32)?(?:[\\/]\*?)?)"
+            r"['\"]?(?:\s|[;|&`'\")]|$)"
+        ),
+        "destructive root deletion is forbidden",
+    ),
     (re.compile(r"(?:^|[\s;|&`'\"(])(?:rd|rmdir|del|erase)\s+[^\n]*/s\b[^\n]*\s+[a-z]:[\\/](?:windows(?:[\\/]system32)?|\*)?(?:\s|['\"]|$)"), "destructive Windows root or system deletion is forbidden"),
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;"), "fork bomb pattern is forbidden"),
     (re.compile(r">\s*/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|hd[a-z])"), "raw block device overwrite is forbidden"),
@@ -381,9 +394,11 @@ def classify_action_command(command: str) -> tuple[str, str]:
     if prog in _SHELL_WRAPPERS:
         return "L1", f"shell wrapper '{prog}' requires explicit approval (L1)"
 
-    # 9. Redirection / chaining / subshell metacharacters -> L1
+    # 9. Redirection / chaining / subshell metacharacters & variable expansion -> L1
     if _SHELL_WRITE_OR_CHAIN_RE.search(raw):
         return "L1", "command contains redirection or shell chaining operators and requires approval (L1)"
+    if _SHELL_ENV_EXPANSION_RE.search(raw):
+        return "L1", "command contains shell variable expansion and requires approval (L1)"
 
     # 10. Strict L0 read-only allowlist
     if prog in _L0_DIRECT_COMMANDS:
@@ -563,11 +578,23 @@ class ActionProposalGate:
         if not isinstance(command, str):
             raise TypeError("command must be a string")
 
-        effective_ttl = self._default_ttl_sec if ttl_sec is None else float(ttl_sec)
-        if effective_ttl <= 0.0:
-            raise ValueError("ttl_sec must be a positive number")
+        if ttl_sec is None:
+            effective_ttl = self._default_ttl_sec
+        else:
+            if isinstance(ttl_sec, bool):
+                raise ValueError("ttl_sec must be a finite positive number")
+            effective_ttl = float(ttl_sec)
+        if not math.isfinite(effective_ttl) or effective_ttl <= 0.0:
+            raise ValueError("ttl_sec must be a finite positive number")
 
-        now = float(time.time() if now_epoch is None else now_epoch)
+        if now_epoch is None:
+            now = float(time.time())
+        else:
+            if isinstance(now_epoch, bool):
+                raise ValueError("now_epoch must be a finite number")
+            now = float(now_epoch)
+        if not math.isfinite(now):
+            raise ValueError("now_epoch must be a finite number")
         tier, reason = classify_action_command(command)
 
         if tier == "L0":
@@ -643,7 +670,14 @@ class ActionProposalGate:
         if not isinstance(proposal_id, str) or not proposal_id.strip():
             raise ValueError("proposal_id must be a non-empty string")
         pid = proposal_id.strip()
-        now = float(time.time() if now_epoch is None else now_epoch)
+        if now_epoch is None:
+            now = float(time.time())
+        else:
+            if isinstance(now_epoch, bool):
+                raise ValueError("now_epoch must be a finite number")
+            now = float(now_epoch)
+        if not math.isfinite(now):
+            raise ValueError("now_epoch must be a finite number")
         clean_actor = str(actor or "user").strip() or "user"
 
         with self._lock:
@@ -659,6 +693,9 @@ class ActionProposalGate:
                 if record["status"] != STATUS_PENDING:
                     record["changed"] = False
                     return record
+
+                if now < float(record["created_at"]):
+                    raise ValueError("now_epoch cannot be earlier than proposal created_at")
 
                 if now >= record["expires_at"]:
                     conn.execute(

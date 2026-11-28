@@ -660,6 +660,44 @@ class TestLoopbackKeepAliveClose(unittest.TestCase):
             self.assertIn(b"HTTP/1.1 400", resp_400)
             self.assertIn(b"connection: close", resp_400.lower())
             self.assertEqual(resp_400.count(b"HTTP/1.1 "), 1)
+
+            # 6) Transfer-Encoding: chunked on allow_empty=True route (/v1/tick) must be rejected & close
+            chunked_payload = b"2\r\n{}\r\n0\r\n\r\n" + smuggled_body
+            raw_chunked_tick = (
+                f"POST /v1/tick HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"{ADMIN_TOKEN_HEADER}: keepalive-secret\r\n"
+                f"{REQUEST_ID_HEADER}: req-chunked-tick\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"\r\n"
+            ).encode("ascii") + chunked_payload
+            resp_chunked_tick = self._send_raw_and_read_all(server.host, server.port, raw_chunked_tick)
+            self.assertTrue(
+                b"HTTP/1.1 400" in resp_chunked_tick or b"HTTP/1.1 411" in resp_chunked_tick,
+                f"unexpected status for chunked tick: {resp_chunked_tick!r}",
+            )
+            self.assertIn(b"connection: close", resp_chunked_tick.lower())
+            self.assertEqual(resp_chunked_tick.count(b"HTTP/1.1 "), 1)
+
+            # 7) Transfer-Encoding + Content-Length CL.TE ambiguity on /v1/cue must be rejected & close
+            raw_chunked_cue = (
+                f"POST /v1/cue HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"{ADMIN_TOKEN_HEADER}: keepalive-secret\r\n"
+                f"{REQUEST_ID_HEADER}: req-chunked-cue\r\n"
+                f"Content-Length: {len(chunked_payload)}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"\r\n"
+            ).encode("ascii") + chunked_payload
+            resp_chunked_cue = self._send_raw_and_read_all(server.host, server.port, raw_chunked_cue)
+            self.assertTrue(
+                b"HTTP/1.1 400" in resp_chunked_cue or b"HTTP/1.1 411" in resp_chunked_cue,
+                f"unexpected status for chunked cue: {resp_chunked_cue!r}",
+            )
+            self.assertIn(b"connection: close", resp_chunked_cue.lower())
+            self.assertEqual(resp_chunked_cue.count(b"HTTP/1.1 "), 1)
         finally:
             server.stop()
 

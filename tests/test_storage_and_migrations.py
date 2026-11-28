@@ -199,7 +199,10 @@ class TestSchemaMigrations(unittest.TestCase):
                 self.assertIsNotNone(report)
                 self.assertEqual(report["previous_version"], 0)
                 self.assertEqual(report["current_version"], CURRENT_SCHEMA_VERSION)
-                self.assertEqual([s["version"] for s in report["applied"]], [1, 2])
+                self.assertEqual(
+                    [s["version"] for s in report["applied"]],
+                    list(range(1, CURRENT_SCHEMA_VERSION + 1)),
+                )
                 self.assertIsNotNone(report["backup_path"])
                 backup_file = Path(report["backup_path"])
                 self.assertTrue(backup_file.exists())
@@ -229,7 +232,10 @@ class TestSchemaMigrations(unittest.TestCase):
                 self.assertEqual(row["last_fired_at"], "")
 
                 applied_rows = get_applied_migrations(hub.connection)
-                self.assertEqual([r["version"] for r in applied_rows], [1, 2])
+                self.assertEqual(
+                    [r["version"] for r in applied_rows],
+                    list(range(1, CURRENT_SCHEMA_VERSION + 1)),
+                )
 
                 # Second call is strictly idempotent and creates no new backup
                 second_report = hub.ensure_migrated()
