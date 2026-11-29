@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -105,24 +105,18 @@ CREATE INDEX IF NOT EXISTS idx_transition_log_intent ON transition_log(intent_id
 def _parse_iso(value: str) -> datetime:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("ISO timestamp must be a non-empty string")
-    normalized = value.strip()
-    if normalized.endswith("Z") or normalized.endswith("z"):
-        normalized = normalized[:-1] + "+00:00"
-    dt = datetime.fromisoformat(normalized)
+    dt = datetime.fromisoformat(value.strip())
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _parse_iso_preserve_tz(value: str) -> datetime:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("ISO timestamp must be a non-empty string")
-    normalized = value.strip()
-    if normalized.endswith("Z") or normalized.endswith("z"):
-        normalized = normalized[:-1] + "+00:00"
-    dt = datetime.fromisoformat(normalized)
+    dt = datetime.fromisoformat(value.strip())
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
+        return dt.replace(tzinfo=UTC)
     return dt
 
 
@@ -137,7 +131,7 @@ def _parse_cron_tz(tz_value: Any) -> str | timezone | ZoneInfo:
     if lower == "local":
         return "local"
     if lower in ("utc", "z"):
-        return timezone.utc
+        return UTC
     offset_match = _OFFSET_TZ_RE.match(tz_str)
     if offset_match:
         sign = 1 if offset_match.group(1) == "+" else -1

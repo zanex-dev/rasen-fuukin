@@ -8,7 +8,7 @@ Provides three read-only probes attachable to ``FuzetsuSandbox``:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import fnmatch
 import hashlib
 import json
@@ -112,7 +112,7 @@ class _LoopbackOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class ProbeStateCache:

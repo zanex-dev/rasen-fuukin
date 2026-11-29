@@ -13,7 +13,7 @@ server, and unit-test environments never incur a GUI import overhead.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import logging
 from pathlib import Path
 from typing import Any
@@ -54,7 +54,7 @@ _FEEDBACK_ALIASES: dict[str, str] = {
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _clamp_unit(value: Any, default: float = 0.0) -> float:

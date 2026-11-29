@@ -4,7 +4,7 @@
 
 ## 核心约束
 
-- **零依赖底座**：`pyproject.toml` 中 `dependencies = []`，仅使用 Python 3.10+ 标准库。
+- **零依赖底座**：`pyproject.toml` 中 `dependencies = []`，仅使用 Python 3.15+ 标准库。
 - **纯净边界**：源码严禁包含本机绝对路径或任何外部私有扩展包名；外部扩展仅通过 `entry_points(group="rasen_fuukin.plugins")` 单向注入。
 - **裸核可测**：支持环境变量开关：
   - `RASEN_FUUKIN_HOME`：运行时数据目录（默认 `~/.rasen_fuukin`）

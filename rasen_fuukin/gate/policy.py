@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import math
 from pathlib import Path
 import sqlite3
@@ -80,20 +80,17 @@ _CARD_TEXT_FIELDS: tuple[str, ...] = (
 def _parse_iso_to_epoch(iso_str: str, field_name: str = "now_iso") -> float:
     if not isinstance(iso_str, str) or not iso_str.strip():
         raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp string")
-    normalized = iso_str.strip()
-    if normalized.endswith(("Z", "z")):
-        normalized = normalized[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(normalized)
+        dt = datetime.fromisoformat(iso_str.strip())
     except ValueError as exc:
         raise ValueError(f"Invalid ISO-8601 timestamp for {field_name}: {iso_str!r}") from exc
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt.timestamp()
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _clamp_threshold(value: float) -> float:

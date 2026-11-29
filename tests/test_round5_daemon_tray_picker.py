@@ -5,7 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -312,7 +312,7 @@ class TestDaemonRunnerRound5Fixes(unittest.TestCase):
 
 class TestPickerRound5Fixes(unittest.TestCase):
     def setUp(self) -> None:
-        self.now = datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc)
+        self.now = datetime(2026, 11, 29, 10, 0, 0, tzinfo=UTC)
         self.picker = TorchPicker()
 
     def test_invalid_clock_minutes_and_hours_are_skipped_safely(self) -> None:
@@ -355,7 +355,7 @@ class TestPickerRound5Fixes(unittest.TestCase):
                 self.picker.compile_turn(clause, now_iso=self.now.isoformat())
 
     def test_relative_duration_overflow_near_datetime_max_is_caught(self) -> None:
-        extreme_now = datetime(9998, 1, 1, 0, 0, tzinfo=timezone.utc)
+        extreme_now = datetime(9998, 1, 1, 0, 0, tzinfo=UTC)
         self.assertIsNone(_resolve_time_expression("999999999天后提醒我", extreme_now))
         self.assertIsNone(_resolve_time_expression("in 999999999 days remind me", extreme_now))
 

@@ -672,8 +672,6 @@ def _parse_iso_datetime(now_iso: str) -> datetime:
     if not isinstance(now_iso, str) or not now_iso.strip():
         raise ValueError("now_iso must be a non-empty ISO-8601 timestamp string")
     normalized = now_iso.strip()
-    if normalized.endswith(("Z", "z")):
-        normalized = normalized[:-1] + "+00:00"
     try:
         return datetime.fromisoformat(normalized)
     except ValueError as exc:

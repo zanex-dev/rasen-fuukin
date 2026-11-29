@@ -7,10 +7,7 @@ import io
 import json
 import os
 import tempfile
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None  # type: ignore[assignment]
+import tomllib
 import unittest
 from pathlib import Path
 from typing import Any
@@ -76,13 +73,9 @@ class TestV051FinalPolishGate(unittest.TestCase):
         self.assertEqual(SERVER_VERSION, "0.6.0")
 
         pyproject_raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        if tomllib is not None:
-            pyproject = tomllib.loads(pyproject_raw)
-            self.assertEqual(pyproject["project"]["version"], "0.6.0")
-            self.assertEqual(pyproject["project"]["dependencies"], [])
-        else:
-            self.assertIn('version = "0.6.0"', pyproject_raw)
-            self.assertIn("dependencies = []", pyproject_raw)
+        pyproject = tomllib.loads(pyproject_raw)
+        self.assertEqual(pyproject["project"]["version"], "0.6.0")
+        self.assertEqual(pyproject["project"]["dependencies"], [])
 
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         readme_head = readme_text[:1000]

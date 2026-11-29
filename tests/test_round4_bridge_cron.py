@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import os
 from pathlib import Path
 import tempfile
@@ -91,10 +91,10 @@ class TestRound4BridgeCron(unittest.TestCase):
 
     def test_cron_matches_and_validate_pin(self) -> None:
         # 2026-12-01 is Tuesday (weekday()=1 -> cron dow=2)
-        tue_9am = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-        tue_915 = datetime(2026, 12, 1, 9, 15, tzinfo=timezone.utc)
+        tue_9am = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        tue_915 = datetime(2026, 12, 1, 9, 15, tzinfo=UTC)
         # 2026-12-06 is Sunday (weekday()=6 -> cron dow=0 and 7)
-        sun_9am = datetime(2026, 12, 6, 9, 0, tzinfo=timezone.utc)
+        sun_9am = datetime(2026, 12, 6, 9, 0, tzinfo=UTC)
 
         self.assertTrue(_cron_matches("0 9 * * *", tue_9am))
         self.assertFalse(_cron_matches("0 9 * * *", tue_915))

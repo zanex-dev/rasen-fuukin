@@ -9,10 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None  # type: ignore[assignment]
+import tomllib
 import unittest
 
 import rasen_fuukin
@@ -66,18 +63,14 @@ class TestV040GrandFusionGate(unittest.TestCase):
         self.assertEqual(SERVER_VERSION, "0.6.0")
 
         pyproject_raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        if tomllib is not None:
-            pyproject = tomllib.loads(pyproject_raw)
-            project = pyproject["project"]
-            self.assertEqual(project["version"], "0.6.0")
-            self.assertEqual(project["dependencies"], [])
-            self.assertEqual(
-                set(project["entry-points"]["rasen_fuukin.plugins"].keys()),
-                EXPECTED_BUILTIN_PLUGINS,
-            )
-        else:
-            self.assertIn('version = "0.6.0"', pyproject_raw)
-            self.assertIn("dependencies = []", pyproject_raw)
+        pyproject = tomllib.loads(pyproject_raw)
+        project = pyproject["project"]
+        self.assertEqual(project["version"], "0.6.0")
+        self.assertEqual(project["dependencies"], [])
+        self.assertEqual(
+            set(project["entry-points"]["rasen_fuukin.plugins"].keys()),
+            EXPECTED_BUILTIN_PLUGINS,
+        )
         self.assertEqual(set(BUILTIN_PLUGIN_FACTORIES.keys()), EXPECTED_BUILTIN_PLUGINS)
 
         with tempfile.TemporaryDirectory() as tmp:

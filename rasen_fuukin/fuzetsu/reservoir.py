@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import math
 from pathlib import Path
@@ -67,7 +67,7 @@ def bigram_cosine_similarity(text_a: str, text_b: str) -> float:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
 def _clamp_similarity(raw_value: float) -> float:

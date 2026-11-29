@@ -7,10 +7,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None  # type: ignore[assignment]
+import tomllib
 import unittest
 
 import rasen_fuukin
@@ -46,40 +43,35 @@ class TestV020PackagingAndDualMode(unittest.TestCase):
         self.assertEqual(SERVER_VERSION, "0.6.0")
 
         pyproject_raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        if tomllib is not None:
-            pyproject = tomllib.loads(pyproject_raw)
-            project = pyproject["project"]
-            self.assertEqual(project["version"], "0.6.0")
-            self.assertEqual(project["readme"], "README.md")
-            self.assertEqual(project["dependencies"], [])
+        pyproject = tomllib.loads(pyproject_raw)
+        project = pyproject["project"]
+        self.assertEqual(project["version"], "0.6.0")
+        self.assertEqual(project["readme"], "README.md")
+        self.assertEqual(project["dependencies"], [])
 
-            entry_points = project["entry-points"]
-            rasen_eps = entry_points["rasen_fuukin.plugins"]
-            self.assertEqual(
-                set(rasen_eps.keys()),
-                {
-                    "builtin_probes",
-                    "pm_bench",
-                    "companion",
-                    "roi_ledger",
-                    "epoch_vault",
-                    "thermal_radar",
-                    "hybrid_matcher",
-                    "bootstrap_importer",
-                },
-            )
-            self.assertIn("shinobu.plugins", entry_points)
-            # Check star_panel entry-point group without spelling host-specific literals
-            star_panel_groups = [
-                group
-                for group, mapping in entry_points.items()
-                if mapping.get("rasen_fuukin") == "rasen_fuukin.bridges.star_panel:create_plugin"
-            ]
-            self.assertEqual(len(star_panel_groups), 1)
-        else:
-            self.assertIn('version = "0.6.0"', pyproject_raw)
-            self.assertIn('readme = "README.md"', pyproject_raw)
-            self.assertIn("dependencies = []", pyproject_raw)
+        entry_points = project["entry-points"]
+        rasen_eps = entry_points["rasen_fuukin.plugins"]
+        self.assertEqual(
+            set(rasen_eps.keys()),
+            {
+                "builtin_probes",
+                "pm_bench",
+                "companion",
+                "roi_ledger",
+                "epoch_vault",
+                "thermal_radar",
+                "hybrid_matcher",
+                "bootstrap_importer",
+            },
+        )
+        self.assertIn("shinobu.plugins", entry_points)
+        # Check star_panel entry-point group without spelling host-specific literals
+        star_panel_groups = [
+            group
+            for group, mapping in entry_points.items()
+            if mapping.get("rasen_fuukin") == "rasen_fuukin.bridges.star_panel:create_plugin"
+        ]
+        self.assertEqual(len(star_panel_groups), 1)
 
     def test_dual_mode_builtin_bootstrap_and_probe_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

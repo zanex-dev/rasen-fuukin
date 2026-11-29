@@ -17,7 +17,7 @@ import argparse
 import base64
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -119,7 +119,7 @@ class EpochVerificationError(ValueError):
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -128,15 +128,13 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
     text = raw.strip()
     if not text:
         return None
-    if text.endswith("Z") or text.endswith("z"):
-        text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
     except ValueError:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _resolve_now_dt(now_iso: str | None) -> datetime:

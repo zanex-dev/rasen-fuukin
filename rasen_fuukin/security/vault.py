@@ -19,7 +19,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import hashlib
 import hmac
 import json
@@ -566,7 +566,7 @@ class IntentionSealStore:
             raise TypeError("intent must be a TypedIntention instance")
         if not isinstance(now_iso, str):
             raise TypeError("now_iso must be a string")
-        sealed_at = now_iso or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        sealed_at = now_iso or datetime.now(UTC).isoformat(timespec="seconds")
         hmac_hex = sign_canonical(
             intent.to_dict(),
             self._master_key,

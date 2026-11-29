@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import os
 from pathlib import Path
 import sqlite3
@@ -35,7 +35,7 @@ class SchemaMigrationStep:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def get_schema_version(conn: sqlite3.Connection) -> int:
@@ -142,7 +142,7 @@ def _create_pre_migration_backup(
     base_backup = Path(f"{db_file}.pre_mig.bak")
     backup_path = base_backup
     if backup_path.exists():
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         suffix = 0
         while True:
             tag = stamp if suffix == 0 else f"{stamp}_{suffix}"

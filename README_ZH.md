@@ -1,14 +1,14 @@
 <h1 align="center">Rasen-Fuukin (螺旋风琴)</h1>
 
 <p align="center">
-  <strong>纯 Python 3.10+ 零依赖前瞻意图调度与注意力经济学微内核（<code>v0.6.0</code>）—— 螺旋音筒触发栓、封绝只读预演沙箱、乘法显著性破封 VoI 闸门、100% 锁定 L0 前缀耳语蓄水池与 7 位小数反主动税算力账本。</strong>
+  <strong>纯 Python 3.15+ 零依赖前瞻意图调度与注意力经济学微内核（<code>v0.6.0</code>）—— 螺旋音筒触发栓、封绝只读预演沙箱、乘法显著性破封 VoI 闸门、100% 锁定 L0 前缀耳语蓄水池与 7 位小数反主动税算力账本。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="pyproject.toml"><img alt="Version 0.6.0" src="https://img.shields.io/badge/Version-0.6.0-38bdf8?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48?style=flat-square" /></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+ (0 deps)" src="https://img.shields.io/badge/Python-3.10%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
+  <a href="pyproject.toml"><img alt="Python 3.15+ (0 deps)" src="https://img.shields.io/badge/Python-3.15%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
   <img alt="100% L0 KV Cache Locked" src="https://img.shields.io/badge/L0%20KV%20Cache-100%25%20Locked-d97706?style=flat-square" />
   <img alt="Stdio / 127.0.0.1 Only" src="https://img.shields.io/badge/Network-stdio%20%2F%20127.0.0.1%20only-059669?style=flat-square" />
 </p>
@@ -23,7 +23,7 @@
 
 主动守护型 Agent 是最危险的本地攻击面之一：一旦不可信网页或外部工具输出伪造了一条高优待办锚点，或者后台守护循环在无人看管时越权读写敏感路径，所谓的“主动助手”就会瞬间沦为本地后门。`rasen-fuukin` 从第一行代码起即锁死物理隔离与密码学自证：
 
-1. **100% 零第三方依赖（`dependencies = []`）**：微内核、单连接共享 SQLite WAL + 全 Unicode/CJK 双字 `FTS5` 滚筒仓、`PPR` 共现图引擎、加密保险箱与双帧 `Stdio MCP` 服务全部构建于 Python `>= 3.10` 标准库（及 Windows 原生 `ctypes`），彻底杜绝第三方 `pip` 供应链投毒。
+1. **100% 零第三方依赖（`dependencies = []`）**：微内核、单连接共享 SQLite WAL + 全 Unicode/CJK 双字 `FTS5` 滚筒仓、`PPR` 共现图引擎、加密保险箱与双帧 `Stdio MCP` 服务全部构建于 Python `>= 3.15` 标准库（及 Windows 原生 `ctypes`），彻底杜绝第三方 `pip` 供应链投毒。
 2. **默认零外联与独占回环守卫（`Stdio` / `127.0.0.1`）**：
    - `rasen mcp` 仅走本地标准输入输出流（`stdin/stdout`，硬限 `16 MiB` 最大帧长，诊断日志严格走 `stderr`），零网络端口监听；
    - `rasen serve` 强制绑定 `127.0.0.1` / `::1`（Windows 下启用 `SO_EXCLUSIVEADDRUSE` 防端口抢占），硬拦截重复 `Host` / `Origin` / `Sec-Fetch-Site` / `Content-Length` 走私请求头，内置有界反重放守卫，并强制以服务端权威时钟校验提案 TTL；
@@ -161,7 +161,7 @@ $$\text{NetVOI} = V_{\text{briefing}} \cdot S_{\text{eff}} - C_{\text{interrupt}
 
 ### 1. 零依赖安装与脉搏自检
 
-仅需 **Python 3.10+**，无需安装任何第三方依赖包：
+仅需 **Python 3.15+**，无需安装任何第三方依赖包：
 
 ```bash
 git clone https://github.com/zanex-dev/rasen-fuukin.git

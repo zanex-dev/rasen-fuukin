@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import hashlib
 import json
 import os
@@ -117,7 +117,7 @@ __all__ = [
 
 def _utc_now_iso() -> str:
     return (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z")
@@ -131,14 +131,13 @@ def _normalize_turn_iso(raw_ts: str | None, fallback_iso: str) -> str:
     text = raw_ts.strip()
     if not text:
         return fallback_iso
-    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
-        parsed = datetime.fromisoformat(candidate)
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         return fallback_iso
     if parsed.tzinfo is None:
         return (
-            parsed.replace(tzinfo=timezone.utc)
+            parsed.replace(tzinfo=UTC)
             .replace(microsecond=0)
             .isoformat()
             .replace("+00:00", "Z")

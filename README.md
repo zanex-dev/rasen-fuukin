@@ -1,14 +1,14 @@
 <h1 align="center">Rasen-Fuukin (螺旋风琴)</h1>
 
 <p align="center">
-  <strong>Zero-Dependency Prospective Intention &amp; Attention-Economics Microkernel in Pure Python 3.10+ Stdlib (<code>v0.6.0</code>) — Pinned Intention Cylinder, Read-Only Fuzetsu Sandbox, Multiplicative Break-Seal VoI Gate, 100% Locked L0 Prefix Whisper Reservoir, and 7-Decimal Anti-ProactivityTax Ledger.</strong>
+  <strong>Zero-Dependency Prospective Intention &amp; Attention-Economics Microkernel in Pure Python 3.15+ Stdlib (<code>v0.6.0</code>) — Pinned Intention Cylinder, Read-Only Fuzetsu Sandbox, Multiplicative Break-Seal VoI Gate, 100% Locked L0 Prefix Whisper Reservoir, and 7-Decimal Anti-ProactivityTax Ledger.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="pyproject.toml"><img alt="Version 0.6.0" src="https://img.shields.io/badge/Version-0.6.0-38bdf8?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48?style=flat-square" /></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+ (0 deps)" src="https://img.shields.io/badge/Python-3.10%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
+  <a href="pyproject.toml"><img alt="Python 3.15+ (0 deps)" src="https://img.shields.io/badge/Python-3.15%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
   <img alt="100% L0 KV Cache Locked" src="https://img.shields.io/badge/L0%20KV%20Cache-100%25%20Locked-d97706?style=flat-square" />
   <img alt="Stdio / 127.0.0.1 Only" src="https://img.shields.io/badge/Network-stdio%20%2F%20127.0.0.1%20only-059669?style=flat-square" />
 </p>
@@ -23,7 +23,7 @@
 
 Proactive agent daemons are an unforgiving attack surface: an untrusted tool output that plants a high-urgency reminder, or an unbounded background loop that mutates files unsupervised, turns helpfulness into a local backdoor. `rasen-fuukin` enforces hard cryptographic and physical boundaries from line one:
 
-1. **Zero Third-Party Dependencies (`dependencies = []`)**: The microkernel, single-connection SQLite WAL + Unicode/CJK `FTS5` cylinder, `Personalized PageRank` co-occurrence engine, encrypted vault, and dual-frame `Stdio MCP` server run **100% on the Python `>= 3.10` standard library** (plus native Win32 `ctypes` on Windows) — zero external `pip` supply-chain risk.
+1. **Zero Third-Party Dependencies (`dependencies = []`)**: The microkernel, single-connection SQLite WAL + Unicode/CJK `FTS5` cylinder, `Personalized PageRank` co-occurrence engine, encrypted vault, and dual-frame `Stdio MCP` server run **100% on the Python `>= 3.15` standard library** (plus native Win32 `ctypes` on Windows) — zero external `pip` supply-chain risk.
 2. **Zero Unprompted External Egress (`Stdio` / `127.0.0.1` Only)**:
    - `rasen mcp` communicates strictly over local `stdin/stdout` pipes (`16 MiB` frame cap, `stderr`-only diagnostics, zero open ports);
    - `rasen serve` hard-binds `127.0.0.1` / `::1` (`SO_EXCLUSIVEADDRUSE` on Windows), rejects duplicate `Host` / `Origin` / `Sec-Fetch-Site` / `Content-Length` headers, enforces bounded anti-replay request nonces, and evaluates proposal TTLs strictly against the server-authoritative clock;
@@ -159,7 +159,7 @@ $$\text{NetVOI} = V_{\text{briefing}} \cdot S_{\text{eff}} - C_{\text{interrupt}
 
 ### 1. Install & Inspect Pulse Banner (Zero External Dependencies)
 
-Requires **Python 3.10+** with zero third-party packages:
+Requires **Python 3.15+** with zero third-party packages:
 
 ```bash
 git clone https://github.com/zanex-dev/rasen-fuukin.git
