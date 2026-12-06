@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import threading
 from typing import Any, Mapping
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -659,11 +660,20 @@ def make_loopback_json_probe(state_cache: ProbeStateCache | None = None):
             urllib.request.ProxyHandler({}),
             _LoopbackOnlyRedirectHandler(),
         )
-        with opener.open(req, timeout=timeout_sec) as resp:
-            status_code = int(getattr(resp, "status", 200))
-            body_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
-            if len(body_bytes) > _MAX_HTTP_RESPONSE_BYTES:
-                raise ValueError("loopback_json response exceeded 1 MiB safety limit")
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                status_code = int(getattr(resp, "status", 200))
+                body_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(body_bytes) > _MAX_HTTP_RESPONSE_BYTES:
+                    raise ValueError("loopback_json response exceeded 1 MiB safety limit")
+        except urllib.error.HTTPError as exc:
+            fp = getattr(exc, "fp", None)
+            try:
+                exc.close()
+            finally:
+                if fp is not None and not fp.closed:
+                    fp.close()
+            raise
 
         payload = json.loads(body_bytes.decode("utf-8"))
         json_path = pred.get("json_path") or pred.get("field")

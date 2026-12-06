@@ -1049,7 +1049,7 @@ def _resolve_time_expression(
     if match:
         try:
             amount_raw = match.group("amount")
-            amount = _ZH_NUM_MAP.get(amount_raw, float(amount_raw))
+            amount = _ZH_NUM_MAP[amount_raw] if amount_raw in _ZH_NUM_MAP else float(amount_raw)
             delta = _zh_duration_to_timedelta(amount, match.group("unit"))
             start_dt = now_dt + delta
             window = max(timedelta(hours=1), min(delta, timedelta(hours=24)))

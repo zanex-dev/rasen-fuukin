@@ -181,7 +181,14 @@ class HttpOpenAICompatRunner:
         except CompilerRunnerError:
             raise
         except urllib.error.HTTPError as exc:
-            raise CompilerRunnerError(f"HTTP error {exc.code}: {exc.reason}") from exc
+            code, reason = exc.code, exc.reason
+            fp = getattr(exc, "fp", None)
+            try:
+                exc.close()
+            finally:
+                if fp is not None and not fp.closed:
+                    fp.close()
+            raise CompilerRunnerError(f"HTTP error {code}: {reason}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise CompilerRunnerError(f"Transport error: {exc}") from exc
 

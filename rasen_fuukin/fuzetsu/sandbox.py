@@ -24,10 +24,25 @@ def _validate_positive_timeout(value: float, field_name: str) -> float:
 class FuzetsuSandbox:
     """Read-only probe runner with timeout, exception isolation, and delta suppression."""
 
-    def __init__(self, default_timeout_sec: float = 3.0) -> None:
+    def __init__(
+        self, default_timeout_sec: float = 3.0, *,
+        max_inflight: int = 16, max_inflight_per_target: int = 2,
+    ) -> None:
         self._default_timeout_sec: float = _validate_positive_timeout(
             default_timeout_sec, "default_timeout_sec"
         )
+        for name, value in (("max_inflight", max_inflight), ("max_inflight_per_target", max_inflight_per_target)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be a positive integer")
+            if value <= 0:
+                raise ValueError(f"{name} must be > 0")
+        if max_inflight_per_target > max_inflight:
+            raise ValueError("max_inflight_per_target must be <= max_inflight")
+        self._max_inflight = max_inflight
+        self._max_inflight_per_target = max_inflight_per_target
+        self._lock = threading.Lock()
+        self._inflight_total: int = 0
+        self._inflight_by_target: dict[str, int] = {}
         self._probes: dict[str, tuple[ProbeFn, float | None]] = {}
 
     @property
@@ -54,19 +69,33 @@ class FuzetsuSandbox:
             if timeout_sec is None
             else _validate_positive_timeout(timeout_sec, "timeout_sec")
         )
-        self._probes[target] = (fn, validated_timeout)
+        with self._lock:
+            self._probes[target] = (fn, validated_timeout)
 
     def unregister_probe(self, target: str) -> bool:
         """Remove a previously registered probe by target."""
-        return self._probes.pop(target, None) is not None
+        with self._lock:
+            return self._probes.pop(target, None) is not None
 
     def has_probe(self, target: str) -> bool:
         """Return whether a probe is registered for the given target."""
-        return target in self._probes
+        with self._lock:
+            return target in self._probes
 
     def registered_targets(self) -> tuple[str, ...]:
         """Return all registered probe target names."""
-        return tuple(self._probes.keys())
+        with self._lock:
+            return tuple(self._probes.keys())
+
+    def inflight_counts(self) -> dict[str, Any]:
+        """Return an independent snapshot of the active probe budget."""
+        with self._lock:
+            return {
+                "total": self._inflight_total,
+                "by_target": dict(self._inflight_by_target),
+                "max_inflight": self._max_inflight,
+                "max_inflight_per_target": self._max_inflight_per_target,
+            }
 
     def stage(self, intent: TypedIntention, now_iso: str) -> StagedBriefing:
         """Run the target probe inside an isolated timeout boundary and stage a briefing."""
@@ -76,7 +105,8 @@ class FuzetsuSandbox:
             raise TypeError("now_iso must be a string")
 
         target = intent.pin.target
-        entry = self._probes.get(target)
+        with self._lock:
+            entry = self._probes.get(target)
         if entry is None:
             default_voi = round(0.5 * (intent.salience + intent.urgency), 6)
             return StagedBriefing(
@@ -102,12 +132,12 @@ class FuzetsuSandbox:
         status, payload = self._invoke_isolated(
             probe_fn, isolated_intent, effective_timeout
         )
-        if status == "timeout":
+        if status in ("busy", "timeout"):
             return StagedBriefing(
                 intent_id=intent.intent_id,
                 has_delta=False,
                 delta_summary="",
-                raw_facts={
+                raw_facts=payload if status == "busy" else {
                     "probe_status": "timeout",
                     "target": target,
                     "timeout_sec": effective_timeout,
@@ -133,14 +163,22 @@ class FuzetsuSandbox:
 
         return self._normalize_probe_result(intent, payload, target, now_iso)
 
-    @staticmethod
+    def _release_inflight(self, target: str) -> None:
+        with self._lock:
+            self._inflight_total -= 1
+            self._inflight_by_target[target] -= 1
+            if self._inflight_by_target[target] == 0:
+                del self._inflight_by_target[target]
+
     def _invoke_isolated(
+        self,
         probe_fn: ProbeFn,
         intent: TypedIntention,
         timeout_sec: float,
     ) -> tuple[str, Any]:
         done = threading.Event()
         outcome: dict[str, Any] = {}
+        target = intent.pin.target
 
         def _worker() -> None:
             try:
@@ -150,10 +188,26 @@ class FuzetsuSandbox:
                 outcome["value"] = exc
                 outcome["status"] = "error"
             finally:
+                self._release_inflight(target)
                 done.set()
 
         thread = threading.Thread(target=_worker, name="fuzetsu-probe", daemon=True)
-        thread.start()
+        with self._lock:
+            inflight_target = self._inflight_by_target.get(target, 0)
+            if self._inflight_total >= self._max_inflight or inflight_target >= self._max_inflight_per_target:
+                return ("busy", {
+                    "probe_status": "busy", "target": target,
+                    "inflight_total": self._inflight_total, "inflight_target": inflight_target,
+                    "max_inflight": self._max_inflight,
+                    "max_inflight_per_target": self._max_inflight_per_target,
+                })
+            self._inflight_total += 1
+            self._inflight_by_target[target] = inflight_target + 1
+        try:
+            thread.start()
+        except BaseException:
+            self._release_inflight(target)
+            raise
         if not done.wait(timeout=timeout_sec):
             return ("timeout", None)
         return (outcome.get("status", "error"), outcome.get("value"))
