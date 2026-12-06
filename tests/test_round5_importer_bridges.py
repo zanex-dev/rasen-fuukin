@@ -104,6 +104,7 @@ class _FakeImporterEngine:
 class TestBootstrapImporterRound5(unittest.TestCase):
     def test_importer_uses_db_hub_transaction_without_executescript_or_raw_commit(self) -> None:
         engine = _FakeImporterEngine()
+        self.addCleanup(engine.db_hub._conn.close)
         # Verify nested outer transaction is preserved when importer initializes & records fingerprints.
         with engine.db_hub.transaction() as outer_conn:
             outer_conn.execute("CREATE TABLE outer_probe (k TEXT)")
@@ -122,6 +123,7 @@ class TestBootstrapImporterRound5(unittest.TestCase):
 
     def test_real_engine_outer_transaction_survives_bootstrap_importer(self) -> None:
         engine = RasenEngine(db_path=":memory:")
+        self.addCleanup(engine.close)
         hub = getattr(engine, "db_hub", None) or getattr(
             getattr(engine, "cylinder", None), "db_hub", None
         )
@@ -147,6 +149,7 @@ class TestBootstrapImporterRound5(unittest.TestCase):
 
     def test_jsonl_bad_turn_ts_falls_back_to_now_iso_without_aborting(self) -> None:
         engine = _FakeImporterEngine()
+        self.addCleanup(engine.db_hub._conn.close)
         importer = RasenBootstrapImporter(engine)
         fallback_iso = "2026-04-10T08:00:00Z"
 
@@ -206,6 +209,7 @@ class TestMcpStdioRound5(unittest.TestCase):
 
     def test_auto_framing_preserves_content_length_on_parse_error_and_recovers(self) -> None:
         engine = RasenEngine(db_path=":memory:")
+        self.addCleanup(engine.close)
         server = RasenMCPServer(engine, framing="auto")
 
         bad_body = b"{malformed-json"
@@ -235,6 +239,7 @@ class TestMcpStdioRound5(unittest.TestCase):
 
     def test_auto_framing_oversized_content_length_replies_with_content_length_error(self) -> None:
         engine = RasenEngine(db_path=":memory:")
+        self.addCleanup(engine.close)
         server = RasenMCPServer(engine, framing="auto")
 
         wire_in = f"Content-Length: {MAX_MESSAGE_BYTES + 100}\r\n\r\n".encode("ascii")
@@ -250,6 +255,7 @@ class TestMcpStdioRound5(unittest.TestCase):
 
     def test_auto_framing_ndjson_parse_error_remains_ndjson(self) -> None:
         engine = RasenEngine(db_path=":memory:")
+        self.addCleanup(engine.close)
         server = RasenMCPServer(engine, framing="auto")
 
         out_buf = io.BytesIO()

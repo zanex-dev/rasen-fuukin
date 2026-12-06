@@ -111,6 +111,7 @@ class TestRound5ActionGate(unittest.TestCase):
 
     def test_nan_inf_and_bool_rejected_for_ttl_and_now_epoch(self) -> None:
         gate = ActionProposalGate(":memory:", default_ttl_sec=60.0)
+        self.addCleanup(gate.close)
         for bad_ttl in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True):
             with self.assertRaises(ValueError, msg=f"bad ttl_sec={bad_ttl!r}"):
                 gate.propose("i1", "git push", ttl_sec=bad_ttl)
@@ -126,6 +127,7 @@ class TestRound5ActionGate(unittest.TestCase):
 
     def test_decide_rejects_backdated_now_epoch(self) -> None:
         gate = ActionProposalGate(":memory:", default_ttl_sec=60.0)
+        self.addCleanup(gate.close)
         proposal = gate.propose("i1", "git push", ttl_sec=60.0, now_epoch=1000.0)
         self.assertEqual(proposal["status"], STATUS_PENDING)
 
@@ -180,6 +182,7 @@ class TestRound5LoopbackServer(unittest.TestCase):
 
     def test_http_duplicate_headers_and_server_clock_enforcement(self) -> None:
         gate = ActionProposalGate(":memory:", default_ttl_sec=0.15)
+        self.addCleanup(gate.close)
         token = "round5-test-token"
         server = RasenLoopbackServer(
             host="127.0.0.1",
@@ -276,6 +279,7 @@ class TestRound5AuditChainAnchor(unittest.TestCase):
             sidecar = Path(f"{db_path}.audit_anchor")
 
             chain = AuditChainLedger(db_path, anchor_key=key)
+            self.addCleanup(chain.close)
             chain.append("commit_intent", "intent-1", {"k": "v1"}, now_iso="2026-11-29T00:00:00Z")
             chain.append("resolve_intent", "intent-1", {"k": "v2"}, now_iso="2026-11-29T00:01:00Z")
 
@@ -299,6 +303,7 @@ class TestRound5AuditChainAnchor(unittest.TestCase):
 
             # Re-opening DB must also refuse to self-resign
             chain_reopened = AuditChainLedger(db_path, anchor_key=key)
+            self.addCleanup(chain_reopened.close)
             res_reopened = chain_reopened.verify_chain()
             self.assertFalse(res_reopened["ok"])
             self.assertEqual(res_reopened.get("reason"), "anchor_mismatch")
@@ -313,6 +318,7 @@ class TestRound5AuditChainAnchor(unittest.TestCase):
             sidecar = Path(f"{db_path}.audit_anchor")
 
             chain = AuditChainLedger(db_path, anchor_key=key)
+            self.addCleanup(chain.close)
             chain.append("commit_intent", "i1", {"a": 1}, now_iso="2026-11-29T00:00:00Z")
             saved_sidecar = sidecar.read_text(encoding="utf-8")
 
@@ -381,6 +387,7 @@ class TestRound5AuditChainAnchor(unittest.TestCase):
 
             # First verify migrates and writes both DB anchor and external sidecar
             chain = AuditChainLedger(db_path, anchor_key=key)
+            self.addCleanup(chain.close)
             res = chain.verify_chain()
             self.assertTrue(res["ok"])
             self.assertTrue(res["anchored"])
@@ -400,6 +407,7 @@ class TestRound5AuditChainAnchor(unittest.TestCase):
             sidecar = Path(f"{db_path}.audit_anchor")
 
             chain = AuditChainLedger(db_path)
+            self.addCleanup(chain.close)
             chain.append("commit_intent", "i1", {"x": 1}, now_iso="2026-11-29T00:00:00Z")
             self.assertFalse(sidecar.exists())
 

@@ -60,8 +60,9 @@ def _http_json(
         with urllib_request.urlopen(req, timeout=5.0) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib_error.HTTPError as exc:
-        payload = json.loads(exc.read().decode("utf-8"))
-        return exc.code, payload
+        with exc:
+            payload = json.loads(exc.read().decode("utf-8"))
+            return exc.code, payload
 
 
 class TestV030FusionGate(unittest.TestCase):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import math
@@ -231,7 +232,7 @@ class ThoughtReservoir:
             return []
 
         threshold = float(min_score)
-        with self._connection(write=bool(consume)) as conn:
+        with self._connection(write=False) as conn:
             if domain is None:
                 rows = conn.execute(
                     """
@@ -252,54 +253,45 @@ class ThoughtReservoir:
                     (domain,),
                 ).fetchall()
 
-            scored: list[tuple[WhisperThought, float]] = []
-            for row in rows:
-                thought = self._row_to_thought(row)
-                candidate_text = self._build_candidate_text(thought)
-                similarity = _clamp_similarity(
-                    self._similarity_fn(context_text, candidate_text)
-                )
-                score = similarity * thought.salience
-                if score >= threshold:
-                    scored.append((thought, score))
+            candidates = [self._row_to_thought(row) for row in rows]
 
-            scored.sort(
-                key=lambda item: (
-                    -item[1],
-                    -item[0].salience,
-                    item[0].created_at,
-                    item[0].thought_id,
-                )
+        scored: list[tuple[WhisperThought, float]] = []
+        for thought in candidates:
+            candidate_text = self._build_candidate_text(thought)
+            similarity = _clamp_similarity(
+                self._similarity_fn(context_text, candidate_text)
             )
-            selected = scored[:top_k]
+            score = similarity * thought.salience
+            if score >= threshold:
+                scored.append((thought, score))
 
-            if consume and selected:
-                surfaced_at = _utc_now_iso()
-                conn.executemany(
+        scored.sort(
+            key=lambda item: (
+                -item[1],
+                -item[0].salience,
+                item[0].created_at,
+                item[0].thought_id,
+            )
+        )
+        if not consume or not scored:
+            return scored[:top_k]
+
+        selected: list[tuple[WhisperThought, float]] = []
+        surfaced_at = _utc_now_iso()
+        with self._connection(write=True) as conn:
+            for thought, score in scored:
+                cursor = conn.execute(
                     """
                     UPDATE whisper_thoughts
                     SET status = 'surfaced', surfaced_at = ?
-                    WHERE thought_id = ?
+                    WHERE thought_id = ? AND status = 'pending'
                     """,
-                    [(surfaced_at, thought.thought_id) for thought, _ in selected],
+                    (surfaced_at, thought.thought_id),
                 )
-                selected = [
-                    (
-                        WhisperThought(
-                            thought_id=thought.thought_id,
-                            intent_id=thought.intent_id,
-                            domain=thought.domain,
-                            summary=thought.summary,
-                            staged_payload=thought.staged_payload,
-                            tags=thought.tags,
-                            salience=thought.salience,
-                            status="surfaced",
-                            created_at=thought.created_at,
-                        ),
-                        score,
-                    )
-                    for thought, score in selected
-                ]
+                if cursor.rowcount == 1:
+                    selected.append((replace(thought, status="surfaced"), score))
+                    if len(selected) == top_k:
+                        break
 
         return selected
 

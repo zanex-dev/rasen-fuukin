@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 import math
 import re
+from threading import RLock
 from typing import Any
 
 from rasen_fuukin.core.kernel import RasenKernel
@@ -272,7 +273,26 @@ class HybridRasenMatcher:
         sparse_weight: float = 1.0,
         alias_weight: float = 0.85,
         ppr_weight: float = 0.70,
+        max_tags_per_observation: int = 24,
+        max_graph_nodes: int = 512,
+        max_neighbors_per_node: int = 64,
+        ppr_cache_size: int = 64,
     ) -> None:
+        for label, value in (
+            ("max_tags_per_observation", max_tags_per_observation),
+            ("max_graph_nodes", max_graph_nodes),
+            ("max_neighbors_per_node", max_neighbors_per_node),
+            ("ppr_cache_size", ppr_cache_size),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{label} must be a positive int")
+        self._max_tags_per_observation = max_tags_per_observation
+        self._max_graph_nodes = max_graph_nodes
+        self._max_neighbors_per_node = max_neighbors_per_node
+        self._ppr_cache_size = ppr_cache_size
+        self._graph_version = 0
+        self._graph_lock = RLock()
+        self._ppr_cache: dict[tuple[int, frozenset[str]], dict[str, float]] = {}
         if isinstance(damping, bool) or not isinstance(damping, (int, float)):
             raise TypeError("damping must be a float in [0.0, 1.0]")
         if not math.isfinite(float(damping)) or not (0.0 <= float(damping) <= 1.0):
@@ -359,7 +379,11 @@ class HybridRasenMatcher:
 
     def _index_graph_node(self, node: str) -> None:
         if node not in self._graph:
+            if len(self._graph) >= self._max_graph_nodes:
+                return
             self._graph[node] = {}
+            self._graph_version += 1
+            self._ppr_cache.clear()
         if _CJK_CHAR_RE.search(node):
             self._graph_cjk_nodes.add(node)
         elif not _PURE_ASCII_ALNUM_RE.match(node) and node not in self._graph_boundary_patterns:
@@ -376,11 +400,10 @@ class HybridRasenMatcher:
             raise ValueError("weight must be finite and positive")
 
         # Resolve each tag entry to its normalized tag and any matched canonical concepts.
+        normalized_tags = dict.fromkeys(_normalize_term(tag) for tag in tags)
+        normalized_tags.pop("", None)
         slot_nodes: list[set[str]] = []
-        for raw_tag in tags:
-            tag = _normalize_term(raw_tag)
-            if not tag:
-                continue
+        for tag in list(normalized_tags)[:self._max_tags_per_observation]:
             resolved: set[str] = {tag}
             matched_concepts = self._extract_concepts(tag)
             resolved.update(matched_concepts.keys())
@@ -389,16 +412,32 @@ class HybridRasenMatcher:
         if len(slot_nodes) < 2:
             return
 
-        for idx in range(len(slot_nodes)):
-            for jdx in range(idx + 1, len(slot_nodes)):
-                for src in slot_nodes[idx]:
-                    for dst in slot_nodes[jdx]:
-                        if src == dst:
-                            continue
-                        self._index_graph_node(src)
-                        self._index_graph_node(dst)
-                        self._graph[src][dst] = self._graph[src].get(dst, 0.0) + w
-                        self._graph[dst][src] = self._graph[dst].get(src, 0.0) + w
+        with self._graph_lock:
+            for idx in range(len(slot_nodes)):
+                for jdx in range(idx + 1, len(slot_nodes)):
+                    for src in sorted(slot_nodes[idx]):
+                        for dst in sorted(slot_nodes[jdx]):
+                            if src == dst:
+                                continue
+                            self._index_graph_node(src)
+                            self._index_graph_node(dst)
+                            if src not in self._graph or dst not in self._graph:
+                                continue
+                            if dst not in self._graph[src]:
+                                weakest = [
+                                    (node, min(self._graph[node], key=self._graph[node].get))
+                                    for node in (src, dst)
+                                    if len(self._graph[node]) >= self._max_neighbors_per_node
+                                ]
+                                if any(self._graph[node][other] >= w for node, other in weakest):
+                                    continue
+                                for node, other in weakest:
+                                    del self._graph[node][other]
+                                    del self._graph[other][node]
+                            self._graph[src][dst] = self._graph[src].get(dst, 0.0) + w
+                            self._graph[dst][src] = self._graph[dst].get(src, 0.0) + w
+                            self._graph_version += 1
+                            self._ppr_cache.clear()
 
     def _extract_concepts(self, text: str) -> Counter[str]:
         lowered = text.lower()
@@ -454,6 +493,20 @@ class HybridRasenMatcher:
 
         return found
 
+    def _ppr_scores(self, nodes: set[str]) -> dict[str, float]:
+        with self._graph_lock:
+            key = (self._graph_version, frozenset(nodes))
+            scores = self._ppr_cache.pop(key, None)
+            if scores is None:
+                scores = personalized_pagerank(
+                    self._graph, {node: 1.0 for node in nodes},
+                    damping=self._damping, iters=self._ppr_iters,
+                )
+                if len(self._ppr_cache) >= self._ppr_cache_size:
+                    del self._ppr_cache[next(iter(self._ppr_cache))]
+            self._ppr_cache[key] = scores
+            return scores
+
     def _ppr_diffusion_similarity(
         self,
         q_nodes: set[str],
@@ -462,22 +515,12 @@ class HybridRasenMatcher:
         if not q_nodes or not d_nodes or not self._graph:
             return 0.0
 
-        q_scores = personalized_pagerank(
-            self._graph,
-            {node: 1.0 for node in q_nodes},
-            damping=self._damping,
-            iters=self._ppr_iters,
-        )
+        q_scores = self._ppr_scores(q_nodes)
         forward_mass = math.fsum(q_scores.get(node, 0.0) for node in d_nodes)
         if forward_mass <= 0.0:
             return 0.0
 
-        d_scores = personalized_pagerank(
-            self._graph,
-            {node: 1.0 for node in d_nodes},
-            damping=self._damping,
-            iters=self._ppr_iters,
-        )
+        d_scores = self._ppr_scores(d_nodes)
         reverse_mass = math.fsum(d_scores.get(node, 0.0) for node in q_nodes)
         if reverse_mass <= 0.0:
             return 0.0
@@ -543,9 +586,10 @@ class HybridRasenMatcher:
         d_concepts = self._extract_concepts(document)
         alias_score = _counter_cosine(q_concepts, d_concepts)
 
-        q_nodes = self._extract_graph_nodes(query, q_concepts)
-        d_nodes = self._extract_graph_nodes(document, d_concepts)
-        ppr_score = self._ppr_diffusion_similarity(q_nodes, d_nodes)
+        with self._graph_lock:
+            q_nodes = self._extract_graph_nodes(query, q_concepts)
+            d_nodes = self._extract_graph_nodes(document, d_concepts)
+            ppr_score = self._ppr_diffusion_similarity(q_nodes, d_nodes)
 
         fused = self._fuse_rrf(sparse_score, alias_score, ppr_score)
         return {
@@ -572,11 +616,11 @@ class HybridRasenMatcher:
 
     def graph_stats(self) -> dict[str, int]:
         """Return node and undirected edge counts of the co-occurrence graph."""
-        directed_edges = sum(len(neighbors) for neighbors in self._graph.values())
-        return {
-            "nodes": len(self._graph),
-            "edges": directed_edges // 2,
-        }
+        with self._graph_lock:
+            return {
+                "nodes": len(self._graph),
+                "edges": sum(len(neighbors) for neighbors in self._graph.values()) // 2,
+            }
 
 
 class HybridMatcherPlugin:

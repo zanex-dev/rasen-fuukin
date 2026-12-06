@@ -676,6 +676,10 @@ class StarPanelBridgePlugin:
     def _build_tk_tab(self, parent: Any) -> Any:
         """Lazily import tkinter and construct the Rasen-Fuukin star-panel tab."""
         import tkinter as tk  # Lazy GUI import — zero top-level tkinter coupling
+        from threading import Thread, get_ident
+
+        ui_thread = get_ident()
+        action_busy = False
 
         root_frame = tk.Frame(parent, bg=THEME["bg_root"], padx=10, pady=8)
         root_frame.pack(fill="both", expand=True)
@@ -897,8 +901,14 @@ class StarPanelBridgePlugin:
             )
 
         def _refresh() -> None:
-            if not root_frame.winfo_exists():
-                raise RuntimeError("rasen tab widget destroyed")
+            try:
+                if get_ident() != ui_thread:
+                    root_frame.after(0, _refresh)
+                    return
+                if not root_frame.winfo_exists():
+                    return
+            except (tk.TclError, RuntimeError):
+                return
             if getattr(self, "_in_radar_tick", False):
                 _render_radar(self._last_radar_state)
                 return
@@ -980,22 +990,66 @@ class StarPanelBridgePlugin:
                 status_var.set(f"反馈记录失败: {exc}")
                 return None
 
-        def _ingest(pin_direct: bool) -> None:
-            try:
-                self.quick_ingest(ingest_entry.get(), pin_direct=pin_direct)
-            except Exception as exc:  # noqa: BLE001
-                status_var.set(f"录入失败: {exc}")
+        def _run_async_action(
+            busy_label: str, work_fn: Callable[[], Any],
+            on_success: Callable[[], Any], on_error: Callable[[Exception], Any],
+        ) -> None:
+            nonlocal action_busy
+            if action_busy:
                 return
-            ingest_entry.delete(0, tk.END)
-            status_var.set("已钉入意图" if pin_direct else "已完成拾火处理")
+            try:
+                if not root_frame.winfo_exists():
+                    return
+                status_var.set(busy_label)
+            except tk.TclError:
+                return
+            action_busy = True
+
+            def _work() -> None:
+                nonlocal action_busy
+                try:
+                    work_fn()
+                except Exception as exc:  # noqa: BLE001 — report action failures on Tk
+                    callback = lambda error=exc: on_error(error)
+                else:
+                    callback = on_success
+
+                def _finish() -> None:
+                    nonlocal action_busy
+                    try:
+                        if root_frame.winfo_exists():
+                            callback()
+                            _refresh()
+                    except tk.TclError:
+                        logger.debug("Rasen tab destroyed during action completion")
+                    finally:
+                        action_busy = False
+
+                try:
+                    root_frame.after(0, _finish)
+                except (tk.TclError, RuntimeError):
+                    action_busy = False
+                    logger.debug("Rasen tab unavailable after background action")
+
+            Thread(target=_work, daemon=True).start()
+
+        def _ingest(pin_direct: bool) -> None:
+            text = ingest_entry.get()
+            def _success() -> None:
+                ingest_entry.delete(0, tk.END)
+                status_var.set("已钉入意图" if pin_direct else "已完成拾火处理")
+            _run_async_action(
+                "正在钉入..." if pin_direct else "正在拾火...",
+                lambda: self.quick_ingest(text, pin_direct=pin_direct), _success,
+                lambda exc: status_var.set(f"录入失败: {exc}"),
+            )
 
         def _manual_tick() -> None:
-            try:
-                self.run_manual_tick()
-            except Exception as exc:  # noqa: BLE001
-                status_var.set(f"Tick 执行失败: {exc}")
-                return
-            status_var.set("Tick 已完成")
+            _run_async_action(
+                "Tick 执行中...", self.run_manual_tick,
+                lambda: status_var.set("Tick 已完成"),
+                lambda exc: status_var.set(f"Tick 执行失败: {exc}"),
+            )
 
         def _decide_selected(approve: bool) -> None:
             selected = _selected_row(proposal_listbox)
