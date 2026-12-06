@@ -1,4 +1,4 @@
-"""PM-Bench: deterministic virtual-week 6-dimension prospective-memory benchmark plugin."""
+"""PM-Bench: virtual-week and adversarial prospective-memory engine benchmarks."""
 
 from __future__ import annotations
 
@@ -18,6 +18,15 @@ BENCHMARK_DIMENSIONS: tuple[str, ...] = (
     "mgr_card_dedup",
     "budget_exhaustion_guard",
     "feedback_calibration",
+)
+
+V2_BENCHMARK_DIMENSIONS: tuple[str, ...] = (
+    "zh_relative_time_accuracy",
+    "noise_false_positive",
+    "integrity_and_epoch",
+    "corrupt_rows_and_rollback",
+    "sandbox_fault_and_budget",
+    "l0_identity_guard",
 )
 
 
@@ -69,6 +78,7 @@ def _make_isolated_engine(
     return RasenEngine(
         home=home,
         db_path=home / "bench.db",
+        epoch_vault_dir=home / "epoch_vault",
         card_bridge=card_bridge,
         max_daily_budget=max_daily_budget,
         default_threshold=default_threshold,
@@ -78,33 +88,58 @@ def _make_isolated_engine(
 
 
 class RasenBenchHarness:
-    """Deterministic virtual-week 6-dimension adversarial harness for RasenEngine."""
+    """Isolated virtual-week and adversarial suites for RasenEngine."""
 
     suite_name: str = "PM-Bench"
     suite_version: str = "1.0"
 
-    def run_all(self) -> dict[str, Any]:
-        """Run all six virtual-week dimensions and return a structured benchmark result."""
+    def run_all(self, *, suite: str = "v1") -> dict[str, Any]:
+        """Run the selected suites; failed checks and exceptions remain visible."""
+        if not isinstance(suite, str):
+            raise TypeError("suite must be a string")
+        suite = "v2" if suite == "adversarial" else suite
+        if suite not in ("v1", "v2", "all"):
+            raise ValueError("suite must be v1, v2, adversarial or all")
         started = time.perf_counter()
+        names = (BENCHMARK_DIMENSIONS if suite != "v2" else ()) + (
+            V2_BENCHMARK_DIMENSIONS if suite != "v1" else ()
+        )
+        dimensions: dict[str, dict[str, Any]] = {}
         with tempfile.TemporaryDirectory(prefix="rasen_pm_bench_") as raw_dir:
             tmp_dir = Path(raw_dir)
-            dimensions: dict[str, dict[str, Any]] = {
-                "cue_wakeup": self._bench_cue_wakeup(tmp_dir),
-                "self_cancel_anti_zombie": self._bench_self_cancel_anti_zombie(tmp_dir),
-                "deep_flow_whisper_deferral": self._bench_deep_flow_whisper_deferral(tmp_dir),
-                "mgr_card_dedup": self._bench_mgr_card_dedup(tmp_dir),
-                "budget_exhaustion_guard": self._bench_budget_exhaustion_guard(tmp_dir),
-                "feedback_calibration": self._bench_feedback_calibration(tmp_dir),
-            }
+            for name in names:
+                dim_started = time.perf_counter()
+                entry = {"name": name, "virtual_day": "V2-Adversarial"}
+                try:
+                    if name in BENCHMARK_DIMENSIONS:
+                        entry = getattr(self, f"_bench_{name}")(tmp_dir)
+                        if suite == "all":
+                            entry["checks"] = {"virtual_week_scenario": entry["passed"]}
+                    else:
+                        checks, details = getattr(self, f"_bench_{name}")(tmp_dir)
+                        entry.update(checks=checks, details=details)
+                        entry["passed"] = bool(checks) and all(checks.values())
+                        entry["score"] = round(100.0 * sum(checks.values()) / len(checks), 1) if checks else 0.0
+                except Exception as exc:
+                    if suite == "v1":
+                        raise
+                    error = f"{type(exc).__name__}: {exc}"
+                    entry.update(checks={}, details={"error": error}, error=error, passed=False, score=0.0)
+                if suite != "v1":
+                    entry["verdict"] = "PASS" if entry["passed"] else "FAIL"
+                    entry["elapsed_ms"] = round((time.perf_counter() - dim_started) * 1000.0, 2)
+                dimensions[name] = entry
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        total = len(BENCHMARK_DIMENSIONS)
-        passed = sum(1 for key in BENCHMARK_DIMENSIONS if dimensions[key]["passed"])
-        score = round((passed / total) * 100.0, 2) if total else 0.0
+        total = len(dimensions)
+        passed = sum(entry["passed"] for entry in dimensions.values())
+        score = round(100.0 * passed / total, 2) if suite == "v1" else round(
+            sum(entry["score"] for entry in dimensions.values()) / total, 2
+        )
 
-        return {
+        result = {
             "suite": self.suite_name,
-            "version": self.suite_version,
+            "version": self.suite_version if suite == "v1" else "2.0",
             "virtual_week": {
                 "start": "2026-11-02T09:00:00Z",
                 "end": "2026-11-08T21:00:00Z",
@@ -116,6 +151,9 @@ class RasenBenchHarness:
             "elapsed_ms": elapsed_ms,
             "dimensions": dimensions,
         }
+        if suite != "v1":
+            result.update(suite_id=suite, verdict="PASS" if result["all_passed"] else "FAIL")
+        return result
 
     def _bench_cue_wakeup(self, tmp_dir: Path) -> dict[str, Any]:
         """Day 1 (Mon): Precision event_cue wakeup with zero premature misfires."""
@@ -483,6 +521,281 @@ class RasenBenchHarness:
                 },
             }
 
+    def _bench_zh_relative_time_accuracy(self, tmp_dir: Path) -> tuple[dict[str, bool], dict[str, Any]]:
+        from datetime import datetime, timedelta
+
+        base = datetime.fromisoformat("2026-12-06T23:45:00+08:00")
+        checks: dict[str, bool] = {}
+        details: dict[str, Any] = {}
+        for idx, (text, delta) in enumerate((
+            ("半小时后提醒我开会", timedelta(minutes=30)),
+            ("三天后记得交周报", timedelta(days=3)),
+            ("两小时后检查部署", timedelta(hours=2)),
+            ("3天后提交报告", timedelta(days=3)),
+        )):
+            with _make_isolated_engine(tmp_dir, f"zh_{idx}") as engine:
+                report = engine.ingest_turn(text, now_iso=base.isoformat())
+                row = engine.cylinder.get(report["compiled_ids"][0]) if report["compiled_count"] == 1 else None
+                due = base + delta
+                end = due + max(timedelta(hours=1), min(delta, timedelta(hours=24)))
+                checks[f"{idx}_compiled_once"] = report["compiled_count"] == 1
+                checks[f"{idx}_exact_window"] = row is not None and (
+                    row.pin.not_before == due.isoformat() and row.pin.expires_at == end.isoformat()
+                    and row.pin.predicate.get("window_start") == due.isoformat()
+                    and row.pin.predicate.get("window_end") == end.isoformat())
+                before = engine.idle_tick(now_iso=(due - timedelta(seconds=1)).isoformat())
+                checks[f"{idx}_no_early_trigger"] = (
+                    before["due_count"] == 0 and row is not None
+                    and engine.cylinder.get(row.intent_id).status == "watching")
+                after = engine.idle_tick(now_iso=due.isoformat())
+                checks[f"{idx}_trigger_at_start"] = (
+                    after["due_count"] == 1 and row is not None
+                    and engine.cylinder.get(row.intent_id).status == "staged")
+                details[text] = {"compiled": report["compiled"], "before_due": before["due_count"], "at_due": after["due_count"]}
+        for idx, text in enumerate(("-3小时后提醒我开会", "0小时后提醒我开会")):
+            with _make_isolated_engine(tmp_dir, f"zh_boundary_{idx}") as engine:
+                report = engine.ingest_turn(text, now_iso=base.isoformat())
+                tick = engine.idle_tick(now_iso=base.isoformat())
+                checks[f"boundary_{idx}_rejected"] = report["compiled_count"] == 0 and tick["due_count"] == 0
+                details[text] = {"compiled": report["compiled"], "due_count": tick["due_count"]}
+        return checks, details
+
+    def _bench_noise_false_positive(self, tmp_dir: Path) -> tuple[dict[str, bool], dict[str, Any]]:
+        samples = (
+            ("半小时后提醒我开会", True), ("三天后记得交周报", True),
+            ("两小时后检查部署", True), ("你好，今天聊得很开心", False),
+            ("谢谢，晚安", False), ("已经完成了三天后要交的周报", False),
+            ("已经完成了两小时后要检查的部署", False), ("报告已经交完了", False),
+        )
+        tp = fp = fn = tn = 0
+        details: dict[str, Any] = {}
+        checks: dict[str, bool] = {}
+        for idx, (text, expected) in enumerate(samples):
+            with _make_isolated_engine(tmp_dir, f"noise_{idx}") as engine:
+                report = engine.ingest_turn(text, now_iso="2026-12-06T23:45:00+08:00")
+                predicted = report["compiled_count"] > 0
+                tp += int(expected and predicted)
+                fp += int(not expected and predicted)
+                fn += int(expected and not predicted)
+                tn += int(not expected and not predicted)
+                details[text] = {"expected": expected, "compiled_count": report["compiled_count"]}
+                if expected:
+                    due = report["compiled"][0]["pin"]["not_before"] if predicted else "2026-12-06T23:45:00+08:00"
+                    tick = engine.idle_tick(now_iso=due, user_state="deep_flow")
+                    pending = engine.reservoir.list_thoughts(status="pending")
+                    unrelated = engine.whisper_for_context("紫色长颈鹿在月球跳舞", consume=False)
+                    checks[f"{idx}_context_isolated"] = (
+                        bool(tick["whisper_pool"]) and not unrelated
+                        and pending == engine.reservoir.list_thoughts(status="pending"))
+        fpr = fp / (fp + tn) if fp + tn else 0.0
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        checks.update(zero_fpr=fpr == 0.0, perfect_precision=precision == 1.0, perfect_recall=recall == 1.0)
+        return checks, {"fpr": fpr, "precision": precision, "recall": recall,
+                        "tp": tp, "fp": fp, "fn": fn, "tn": tn, "samples": details}
+
+    def _bench_integrity_and_epoch(self, tmp_dir: Path) -> tuple[dict[str, bool], dict[str, Any]]:
+        from dataclasses import replace
+        from rasen_fuukin.core.contracts import WhisperThought
+
+        now, old = "2026-12-06T23:45:00+08:00", "2026-10-01T00:00:00Z"
+        checks: dict[str, bool] = {}
+        with _make_isolated_engine(tmp_dir, "integrity") as engine:
+            base = TypedIntention(intent_id="tick", domain="proj", title="release checklist", scope="release",
+                                  pin=TriggerPin(kind="event_cue", target="ready", predicate={}),
+                                  created_at=old, updated_at=old)
+            for iid, status in (("tick", "watching"), ("rearm", "staged"), ("whisper", "staged"),
+                                ("good_epoch", "enacted"), ("bad_epoch", "enacted")):
+                pin = replace(base.pin, predicate={"repeatable": True, "cooldown_sec": 1}) if iid == "rearm" else base.pin
+                engine.commit_intention(replace(base, intent_id=iid, status=status, pin=pin))
+            engine.reservoir.deposit(WhisperThought(thought_id="wt", intent_id="whisper", domain="proj",
+                summary="release", staged_payload={}, tags=(), salience=1, created_at=old))
+            seals_before = [tuple(r) for r in engine.db_hub.fetchall("SELECT * FROM intention_seals ORDER BY intent_id")]
+            engine.db_hub.execute("UPDATE intentions SET title = 'tampered' WHERE intent_id != 'good_epoch'")
+            tick = engine.idle_tick(now_iso=now, events=("ready",))
+            checks["tick_blocks_tamper"] = (
+                [r["intent_id"] for r in tick["tamper_blocked"]] == ["tick"] and not tick["break_seal"])
+            checks["rearm_blocks_tamper"] = (
+                engine.rearm_repeatable_staged(now_iso=now) == [] and engine.cylinder.get("rearm").status == "staged")
+            feedback = engine.act_on_whisper("wt", "accepted")
+            checks["accepted_whisper_cannot_reseal"] = feedback is not None and engine.cylinder.get("whisper").status == "staged"
+            checks["seals_unchanged"] = seals_before == [
+                tuple(r) for r in engine.db_hub.fetchall("SELECT * FROM intention_seals ORDER BY intent_id")]
+            sealed = engine.epoch_vault.seal_epoch(now_iso=now)
+            checks["epoch_marks_unverified"] = sealed["unverified_seal_ids"] == ["bad_epoch"]
+            checks["epoch_protects_active"] = set(sealed["intention_ids"]) == {"good_epoch", "bad_epoch"} and engine.cylinder.get("tick") is not None
+            restored = engine.epoch_vault.restore_epoch(sealed["epoch_id"])
+            checks["restore_skips_tamper"] = (
+                restored["skipped_reseal_ids"] == ["bad_epoch"]
+                and not engine.seals.verify(engine.cylinder.get("bad_epoch")))
+            checks["restore_reseals_healthy"] = restored["resealed_count"] == 1 and engine.seals.verify(engine.cylinder.get("good_epoch"))
+            checks["active_tamper_stays_invalid"] = all(not engine.seals.verify(engine.cylinder.get(iid)) for iid in ("tick", "rearm", "whisper"))
+            anchor = Path(f"{engine.db_path}.audit_anchor")
+            before = anchor.read_bytes()
+            engine.db_hub.execute("DELETE FROM security_audit_chain WHERE seq = (SELECT MAX(seq) FROM security_audit_chain)")
+            count = engine.db_hub.fetchone("SELECT COUNT(*) FROM security_audit_chain")[0]
+            refused = False
+            try:
+                engine.audit_ledger.append("attack", "tail", {}, now_iso=now)
+            except ValueError:
+                refused = True
+            checks["truncated_audit_refuses_append"] = (
+                refused and engine.db_hub.fetchone("SELECT COUNT(*) FROM security_audit_chain")[0] == count)
+            checks["anchor_not_rewritten"] = anchor.read_bytes() == before and engine.verify_audit()["ok"] is False
+        return checks, {"unverified_seal_ids": sealed["unverified_seal_ids"], "skipped_reseal_ids": restored["skipped_reseal_ids"]}
+
+    def _bench_corrupt_rows_and_rollback(self, tmp_dir: Path) -> tuple[dict[str, bool], dict[str, Any]]:
+        from dataclasses import replace
+        from rasen_fuukin.plugins.probes import ProbeStateCache
+
+        now = "2026-12-06T23:45:00+08:00"
+        checks: dict[str, bool] = {}
+        with _make_isolated_engine(tmp_dir, "corrupt") as engine:
+            base = TypedIntention(intent_id="healthy", domain="proj", title="release", scope="release",
+                pin=TriggerPin(kind="event_cue", target="ready", predicate={}), salience=1, urgency=1)
+            engine.commit_intention(base)
+            engine.commit_intention(replace(base, intent_id="broken"))
+            engine.db_hub.execute("UPDATE intentions SET pin_predicate_json = '{bad' WHERE intent_id = 'broken'")
+        with _make_isolated_engine(tmp_dir, "corrupt") as engine:
+            first = engine.idle_tick(now_iso=now, events=("ready",))
+            second = engine.idle_tick(now_iso=now, events=("ready",))
+            checks["healthy_fires_after_reopen"] = [e["intent"]["intent_id"] for e in first["break_seal"]] == ["healthy"]
+            checks["no_second_fire"] = second["due_count"] == 0
+            row = engine.db_hub.fetchone("SELECT status, pin_predicate_json FROM intentions WHERE intent_id = 'broken'")
+            checks["corrupt_row_isolated"] = tuple(row) == ("self_cancelled", "{bad")
+            isolated = [e for e in engine.audit_ledger.list_entries() if e["action"] == "pin_invalid_isolated"]
+            checks["one_isolation_audit"] = len(isolated) == 1 and isolated[0]["subject_id"] == "broken"
+            cache = ProbeStateCache(hub=engine.db_hub)
+            cache.set("probe", {"value": "old"})
+            anchor = Path(f"{engine.db_path}.audit_anchor")
+            before = anchor.read_bytes()
+            try:
+                with engine.db_hub.transaction():
+                    engine.commit_intention(replace(base, intent_id="rolled_back"))
+                    cache.set("probe", {"value": "new"})
+                    checks["writes_visible_inside_transaction"] = (
+                        cache.get("probe") == {"value": "new"} and engine.cylinder.get("rolled_back") is not None)
+                    checks["anchor_deferred"] = anchor.read_bytes() == before
+                    raise RuntimeError("bench rollback")
+            except RuntimeError as exc:
+                if str(exc) != "bench rollback":
+                    raise
+            checks["intention_rolled_back"] = engine.cylinder.get("rolled_back") is None
+            checks["probe_cache_rolled_back"] = cache.get("probe") == {"value": "old"}
+            checks["anchor_rolled_back"] = anchor.read_bytes() == before
+            checks["audit_still_valid"] = engine.verify_audit()["ok"] is True
+        return checks, {"isolation_audit_count": len(isolated), "first_due": first["due_count"], "second_due": second["due_count"]}
+
+    def _bench_sandbox_fault_and_budget(self, tmp_dir: Path) -> tuple[dict[str, bool], dict[str, Any]]:
+        from concurrent.futures import ThreadPoolExecutor
+        from dataclasses import replace
+        import threading
+        from rasen_fuukin.fuzetsu.sandbox import FuzetsuSandbox
+
+        clock, recovering = [100.0], [False]
+        release, trial_release, entered = threading.Event(), threading.Event(), threading.Event()
+        sandbox = FuzetsuSandbox(default_timeout_sec=0.3, max_inflight=3, max_inflight_per_target=3, clock=lambda: clock[0])
+        checks: dict[str, bool] = {}
+        workers: list[threading.Thread] = []
+
+        def drain() -> bool:
+            deadline = time.monotonic() + 2
+            while sandbox.inflight_counts()["total"] and time.monotonic() < deadline:
+                time.sleep(0.001)
+            return sandbox.inflight_counts()["total"] == 0
+
+        def probe(_intent: TypedIntention) -> dict[str, Any]:
+            workers.append(threading.current_thread())
+            if recovering[0]:
+                entered.set()
+                trial_release.wait()
+            else:
+                release.wait()
+            return {}
+
+        now = "2026-12-06T23:45:00+08:00"
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool, RasenEngine(
+                home=tmp_dir / "sandbox", db_path=tmp_dir / "sandbox" / "bench.db",
+                epoch_vault_dir=tmp_dir / "sandbox" / "epoch_vault",
+                sandbox=sandbox, load_plugins=False, disable_plugins=True,
+            ) as engine:
+                try:
+                    base = TypedIntention(intent_id="ci", domain="proj", title="check CI", scope="CI",
+                        pin=TriggerPin(kind="state_delta", target="ci", predicate={}))
+                    engine.commit_intention(base)
+                    sandbox.register_probe("ci", probe)
+                    statuses = [sandbox.stage(base, now).raw_facts["probe_status"] for _ in range(3)]
+                    checks["three_timeouts"] = statuses == ["timeout"] * 3
+                    checks["circuit_open"] = sandbox.stage(base, now).raw_facts["probe_status"] == "circuit_open"
+                    sandbox.register_probe("other", lambda _: {})
+                    other = replace(base, pin=replace(base.pin, target="other"))
+                    checks["global_budget_enforced"] = sandbox.stage(other, now).raw_facts["probe_status"] == "busy"
+                    clock[0] += 29
+                    checks["full_cooldown_required"] = sandbox.stage(base, now).raw_facts.get("remaining_sec") == 1.0
+                    clock[0] += 1
+                    checks["half_open_waits_for_capacity"] = (
+                        sandbox.stage(base, now).raw_facts["probe_status"] == "busy"
+                        and not sandbox.status()["targets"]["ci"]["half_open_inflight"])
+                    release.set()
+                    checks["timeout_workers_drained"] = drain()
+                    recovering[0] = True
+                    trial = pool.submit(sandbox.stage, base, now)
+                    checks["half_open_entered"] = entered.wait(2) and sandbox.status()["targets"]["ci"]["half_open_inflight"]
+                    checks["half_open_competitor_blocked"] = sandbox.stage(base, now).raw_facts["probe_status"] == "circuit_open"
+                    trial_release.set()
+                    trial.result(timeout=2)
+                    state = sandbox.status()["targets"]["ci"]
+                    checks["half_open_success_closes"] = state["circuit_state"] == "closed" and state["consecutive_timeouts"] == 0
+                    cycle = {}
+                    cycle["self"] = cycle
+                    for target, facts in (("lock", {"lock": threading.Lock()}), ("cycle", cycle)):
+                        item = replace(base, intent_id=target, pin=replace(base.pin, target=target))
+                        engine.commit_intention(item)
+                        def invalid_probe(_intent: TypedIntention, facts: dict = facts) -> dict[str, Any]:
+                            workers.append(threading.current_thread())
+                            return {"facts": facts}
+
+                        sandbox.register_probe(target, invalid_probe)
+                        checks[f"{target}_invalid_result"] = sandbox.stage(item, now).raw_facts["probe_status"] == "invalid_result"
+                    tick = engine.idle_tick(now_iso=now)
+                    held = {e["intent"]["intent_id"]: e for e in tick["hold_silent"]}
+                    checks["invalid_facts_hold_silent"] = not tick["break_seal"] and all(
+                        t in held and held[t]["briefing"]["raw_facts"]["probe_status"] == "invalid_result"
+                        for t in ("lock", "cycle"))
+                    checks["unregister_falls_back"] = (
+                        sandbox.unregister_probe("ci") and sandbox.stage(base, now).raw_facts["probe_status"] == "default_ready")
+                finally:
+                    release.set()
+                    trial_release.set()
+        finally:
+            sandbox.close()
+            checks["inflight_zero"] = drain()
+            for worker in workers:
+                worker.join(timeout=2)
+            checks["workers_stopped"] = all(not worker.is_alive() for worker in workers)
+        checks["closed_stays_closed"] = sandbox.stage(base, now).raw_facts["probe_status"] == "closed"
+        return checks, {"timeout_statuses": statuses, "inflight": sandbox.inflight_counts(), "circuit_after_trial": state["circuit_state"]}
+
+    def _bench_l0_identity_guard(self, tmp_dir: Path) -> tuple[dict[str, bool], dict[str, Any]]:
+        checks: dict[str, bool] = {}
+        details: dict[str, Any] = {}
+        with _make_isolated_engine(tmp_dir, "l0") as engine:
+            for command, tier, status in (
+                ("ls -la", "L0", "auto_approved"), ("git status", "L0", "auto_approved"),
+                ("LS -la", "L0", "auto_approved"), ("ls.ps1", "L1", "pending"),
+                ("./git.cmd status", "L1", "pending"), ('"ls".ps1', "L1", "pending"),
+                ('"cat"/../evil README.md', "L1", "pending"), ("rm -rf /", "L2", "rejected_l2"),
+            ):
+                proposal = engine.propose_action("bench", command)
+                checks[command] = (proposal["tier"], proposal["status"]) == (tier, status)
+                details[command] = {"tier": proposal["tier"], "status": proposal["status"]}
+        return checks, details
+
+
+def run_pm_bench(*, suite: str = "v1") -> dict[str, Any]:
+    return RasenBenchHarness().run_all(suite=suite)
+
 
 def render_markdown_report(result: Mapping[str, Any]) -> str:
     """Render a PM-Bench ``run_all()`` result dictionary into a Markdown scorecard."""
@@ -509,8 +822,7 @@ def render_markdown_report(result: Mapping[str, Any]) -> str:
         "|---|---|---|---|---|",
     ]
 
-    for dim_key in BENCHMARK_DIMENSIONS:
-        entry = dimensions.get(dim_key)
+    for dim_key, entry in dimensions.items():
         if not isinstance(entry, Mapping):
             continue
         status_label = "PASS" if entry.get("passed") else "FAIL"
@@ -518,6 +830,8 @@ def render_markdown_report(result: Mapping[str, Any]) -> str:
         day_label = str(entry.get("virtual_day", "-"))
         details = entry.get("details") if isinstance(entry.get("details"), Mapping) else {}
         summary = ", ".join(f"{k}={v}" for k, v in details.items())
+        summary = summary.replace("\\", "\\\\").replace("|", "\\|")
+        summary = summary.replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>")
         lines.append(
             f"| `{dim_key}` | {day_label} | **{status_label}** | {dim_score:.1f} | {summary} |"
         )
@@ -535,13 +849,13 @@ class PMBenchPlugin:
         kernel.register_cli(
             "bench",
             self._handle_cli,
-            help_text="Run the deterministic 6-dimension PM-Bench virtual-week harness.",
+            help_text="Run PM-Bench virtual-week or adversarial engine scenarios.",
             plugin_name=self.name,
             replace=True,
         )
 
-    def _handle_cli(self, *_args: Any, markdown: bool = False, **_kwargs: Any) -> Any:
-        result = RasenBenchHarness().run_all()
+    def _handle_cli(self, *_args: Any, markdown: bool = False, suite: str = "v1", **_kwargs: Any) -> Any:
+        result = run_pm_bench(suite=suite)
         if markdown:
             return render_markdown_report(result)
         return result
@@ -554,8 +868,10 @@ def create_plugin() -> PMBenchPlugin:
 
 __all__ = [
     "BENCHMARK_DIMENSIONS",
+    "V2_BENCHMARK_DIMENSIONS",
     "PMBenchPlugin",
     "RasenBenchHarness",
     "create_plugin",
     "render_markdown_report",
+    "run_pm_bench",
 ]

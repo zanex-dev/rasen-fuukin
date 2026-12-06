@@ -168,15 +168,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # 9. bench
-    p_bench = subparsers.add_parser("bench", parents=[sub_common], help="Run or list PM-Bench 6-dimension virtual-week benchmarks.")
+    p_bench = subparsers.add_parser("bench", parents=[sub_common], help="Run or list PM-Bench suites.")
     bench_sub = p_bench.add_subparsers(dest="bench_action", required=True)
-    p_bench_run = bench_sub.add_parser("run", parents=[sub_common], help="Run all 6 PM-Bench virtual-week scenarios.")
+    p_bench_run = bench_sub.add_parser("run", parents=[sub_common], help="Run a PM-Bench suite.")
+    p_bench_run.add_argument("--suite", choices=("v1", "v2", "all"), default="v1")
+    p_bench_run.add_argument("--fail-below", type=float, default=None, metavar="SCORE")
     p_bench_run.add_argument(
         "--markdown",
         action="store_true",
         help="Emit Markdown report even when combined with standard formatting.",
     )
-    bench_sub.add_parser("list-cases", parents=[sub_common], help="List all 6 PM-Bench benchmark dimensions.")
+    p_bench_list = bench_sub.add_parser("list-cases", parents=[sub_common], help="List PM-Bench benchmark dimensions.")
+    p_bench_list.add_argument("--suite", choices=("v1", "v2", "all"), default="v1")
 
     # 10. companion
     p_comp = subparsers.add_parser("companion", parents=[sub_common], help="Manage non-destructive MCP companion configuration.")
@@ -369,20 +372,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = args.command
     if cmd == "bench":
         if args.bench_action == "list-cases":
-            payload = {"ok": True, "dimensions": list(BENCHMARK_DIMENSIONS)}
+            from rasen_fuukin.plugins.pm_bench import V2_BENCHMARK_DIMENSIONS
+
+            names = (BENCHMARK_DIMENSIONS if args.suite != "v2" else ()) + (
+                V2_BENCHMARK_DIMENSIONS if args.suite != "v1" else ()
+            )
+            payload = {"ok": True, "dimensions": list(names)}
             _emit(
                 payload,
                 as_json=args.json,
-                human_lines=["PM-Bench Dimensions:"] + [f"- {name}" for name in BENCHMARK_DIMENSIONS],
+                human_lines=["PM-Bench Dimensions:"] + [f"- {name}" for name in names],
             )
             return 0
         if args.bench_action == "run":
-            result = RasenBenchHarness().run_all()
+            from math import isfinite
+
+            if args.fail_below is not None and (not isfinite(args.fail_below) or not 0 <= args.fail_below <= 100):
+                parser.error("--fail-below must be a finite score in [0.0, 100.0]")
+            result = RasenBenchHarness().run_all(suite=args.suite)
             if args.json and not args.markdown:
                 _emit(result, as_json=True)
             else:
                 print(render_markdown_report(result))
-            return 0 if result.get("all_passed") else 1
+            return 0 if result["all_passed"] and (args.fail_below is None or result["score"] >= args.fail_below) else 1
 
     if cmd == "companion":
         try:
