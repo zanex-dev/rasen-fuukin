@@ -401,6 +401,7 @@ class RasenEngine:
         self.db_hub: RasenSQLiteHub = RasenSQLiteHub(self.db_path, auto_migrate=True)
         try:
             self.cylinder: IntentionCylinder = IntentionCylinder(self.db_path, hub=self.db_hub, owns_hub=True)
+            self._owns_sandbox: bool = (sandbox is None)
             self.sandbox: FuzetsuSandbox = (
                 sandbox if sandbox is not None else FuzetsuSandbox(default_timeout_sec=default_timeout_sec)
             )
@@ -566,6 +567,8 @@ class RasenEngine:
 
     def close(self) -> None:
         """Close all underlying SQLite connections."""
+        if self._owns_sandbox:
+            self.sandbox.close()
         self.cylinder.close()
         self.reservoir.close()
         self.gate.close()
@@ -1693,7 +1696,12 @@ class RasenEngine:
         if auto_bridge_home is None and old_auto_bridge is not None:
             auto_bridge_home = getattr(old_auto_bridge, "home", None)
         if replacing_self:
-            self.close()
+            owns_sandbox = self._owns_sandbox
+            self._owns_sandbox = False
+            try:
+                self.close()
+            finally:
+                self._owns_sandbox = owns_sandbox
         try:
             result = import_safe_bundle(
                 bundle_path,
