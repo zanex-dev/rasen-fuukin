@@ -825,6 +825,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     engine.db_path,
                     args.vault_dir,
                     seal_fn=engine.seals.seal,
+                    verify_seal_fn=engine.seals.verify,
                 )
             else:
                 if engine.epoch_vault is None:

@@ -299,10 +299,13 @@ class EpochColdVault:
         vault_dir: Path | str,
         *,
         seal_fn: Callable[[TypedIntention], Any] | None = None,
+        verify_seal_fn: Callable[[TypedIntention], bool] | None = None,
         monologue_table: str | None = None,
     ) -> None:
         if seal_fn is not None and not callable(seal_fn):
             raise TypeError("seal_fn must be callable or None")
+        if verify_seal_fn is not None and not callable(verify_seal_fn):
+            raise TypeError("verify_seal_fn must be callable or None")
         if monologue_table is not None:
             _validate_sql_ident(monologue_table)
 
@@ -312,6 +315,12 @@ class EpochColdVault:
         self.epochs_dir: Path = self.vault_dir / "epochs"
         self.index_db_path: Path = self.vault_dir / "epoch_index.db"
         self._seal_fn: Callable[[TypedIntention], Any] | None = seal_fn
+        if verify_seal_fn is None and seal_fn is not None:
+            owner = getattr(seal_fn, "__self__", None)
+            candidate_verify = getattr(owner, "verify", None)
+            if callable(candidate_verify):
+                verify_seal_fn = candidate_verify
+        self._verify_seal_fn = verify_seal_fn
         self._monologue_table: str | None = monologue_table
         self._lock = threading.RLock()
 
@@ -723,11 +732,32 @@ class EpochColdVault:
 
         with self._lock:
             with self._open_hot_db() as hot_conn:
+                has_seals = _table_exists(hot_conn, "intention_seals")
                 collected = self._collect_candidates(hot_conn, older_than_days=days, now_dt=now_dt)
 
             intent_records: list[dict[str, Any]] = collected["intent_records"]
             monologue_records: list[dict[str, Any]] = collected["monologue_records"]
             protected_active_count: int = collected["protected_active_count"]
+            if (
+                intent_records
+                and has_seals
+                and self._seal_fn is not None
+                and self._verify_seal_fn is None
+            ):
+                raise ValueError(
+                    "verify_seal_fn is required when archiving intentions with seal_fn "
+                    "from a database containing intention_seals"
+                )
+            unverified_seal_ids: list[str] = []
+            for rec in intent_records:
+                if self._verify_seal_fn is not None:
+                    rec["seal_verified"] = bool(
+                        self._verify_seal_fn(TypedIntention.from_dict(rec["intention"]))
+                    )
+                else:
+                    rec["seal_verified"] = None
+                if rec["seal_verified"] is False:
+                    unverified_seal_ids.append(rec["intent_id"])
 
             if not intent_records and not monologue_records:
                 return {
@@ -741,6 +771,7 @@ class EpochColdVault:
                     "monologue_ids": [],
                     "root_sha256": None,
                     "protected_active_count": protected_active_count,
+                    "unverified_seal_ids": unverified_seal_ids,
                 }
 
             epoch_id = f"ep_{now_dt.strftime('%Y%m%dT%H%M%SZ')}_{secrets.token_hex(4)}"
@@ -988,6 +1019,7 @@ class EpochColdVault:
                 "epoch_dir": str(final_dir),
                 "rel_path": rel_path,
                 "protected_active_count": protected_active_count,
+                "unverified_seal_ids": unverified_seal_ids,
             }
 
     def list_epochs(self) -> list[dict[str, Any]]:
@@ -1118,6 +1150,8 @@ class EpochColdVault:
             )
 
             restored_typed: list[TypedIntention] = []
+            skipped_reseal_ids: list[str] = []
+            reseal_typed: list[TypedIntention] = []
             restored_monologue_ids: list[str] = []
             skipped_active: list[str] = []
 
@@ -1125,6 +1159,7 @@ class EpochColdVault:
                 has_fts = _table_exists(hot_conn, "cylinder_fts")
                 has_probes = _table_exists(hot_conn, "probe_snapshots")
                 has_transitions = _table_exists(hot_conn, "transition_log")
+                has_seals = _table_exists(hot_conn, "intention_seals")
                 intent_cols = {
                     str(col_row["name"])
                     for col_row in hot_conn.execute("PRAGMA table_info(intentions)").fetchall()
@@ -1411,6 +1446,15 @@ class EpochColdVault:
                                     )
 
                         restored_typed.append(intention)
+                        require_verified = self._verify_seal_fn is not None or has_seals
+                        if (
+                            rec.get("seal_verified") is True
+                            if require_verified
+                            else rec.get("seal_verified") is not False
+                        ):
+                            reseal_typed.append(intention)
+                        elif self._seal_fn is not None:
+                            skipped_reseal_ids.append(intention.intent_id)
 
                     for mrec in verified["monologues"]:
                         tbl = _validate_sql_ident(str(mrec["table_name"]))
@@ -1434,7 +1478,7 @@ class EpochColdVault:
 
             resealed_count = 0
             if self._seal_fn is not None:
-                for intention in restored_typed:
+                for intention in reseal_typed:
                     self._seal_fn(intention)
                     resealed_count += 1
 
@@ -1444,6 +1488,7 @@ class EpochColdVault:
                 "restored_intentions": len(restored_typed),
                 "restored_monologues": len(restored_monologue_ids),
                 "resealed_count": resealed_count,
+                "skipped_reseal_ids": skipped_reseal_ids,
                 "intention_ids": [item.intent_id for item in restored_typed],
                 "monologue_ids": restored_monologue_ids,
                 "skipped_active": skipped_active,
@@ -1526,11 +1571,13 @@ class EpochVaultPlugin:
 
         resolved_vault_dir = resolve_epoch_vault_dir(engine, vault_dir=vault_dir)
         seal_fn: Callable[[TypedIntention], Any] | None = None
+        verify_seal_fn: Callable[[TypedIntention], bool] | None = None
         if engine is not None:
             seal_store = getattr(engine, "seals", None) or getattr(engine, "seal_store", None)
             if seal_store is not None and callable(getattr(seal_store, "seal", None)):
                 seal_fn = seal_store.seal
-        return EpochColdVault(resolved_db, resolved_vault_dir, seal_fn=seal_fn)
+                verify_seal_fn = getattr(seal_store, "verify", None)
+        return EpochColdVault(resolved_db, resolved_vault_dir, seal_fn=seal_fn, verify_seal_fn=verify_seal_fn)
 
     def handle_cli(
         self,

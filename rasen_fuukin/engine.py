@@ -523,6 +523,7 @@ class RasenEngine:
                     self.db_path,
                     resolved_epoch_dir,
                     seal_fn=self.seals.seal,
+                    verify_seal_fn=self.seals.verify,
                 )
 
             if thermal_radar is not None:
@@ -951,10 +952,6 @@ class RasenEngine:
                 continue
 
             intent_id = f"foresight:{card_id}"
-            existing = self.cylinder.get(intent_id)
-            if existing is not None and existing.status in _TERMINAL_STATUSES:
-                continue
-
             raw_domain = str(card.get("domain") or "proj").strip()
             domain = raw_domain if raw_domain in _DOMAIN_SET else "proj"
 
@@ -997,6 +994,13 @@ class RasenEngine:
 
             with self.db_hub.transaction():
                 cur = self.cylinder.get(intent_id)
+                if cur is not None and not self.seals.verify(cur):
+                    self.audit_ledger.append(
+                        "tampered_intention_blocked", cur.intent_id,
+                        {"domain": cur.domain, "status": cur.status, "action": "sync_foresight_cards"},
+                        now_iso=ts,
+                    )
+                    continue
                 if cur is not None and cur.status in _TERMINAL_STATUSES:
                     continue
                 intention = TypedIntention(
@@ -1236,6 +1240,11 @@ class RasenEngine:
                     cur = self.cylinder.get(intent.intent_id)
                     if cur is None or cur.status not in ("formed", "watching"):
                         continue
+                    if not self.seals.verify(cur):
+                        blocked = {"intent_id": cur.intent_id, "domain": cur.domain, "status": cur.status, "action": "idle_tick"}
+                        self.audit_ledger.append("tampered_intention_blocked", cur.intent_id, blocked, now_iso=ts)
+                        tamper_blocked.append(blocked)
+                        continue
                     updated = self.cylinder.transition(
                         intent.intent_id,
                         "self_cancelled",
@@ -1271,6 +1280,11 @@ class RasenEngine:
                 with self.db_hub.transaction():
                     cur = self.cylinder.get(intent.intent_id)
                     if cur is None or cur.status not in ("formed", "watching"):
+                        continue
+                    if not self.seals.verify(cur):
+                        blocked = {"intent_id": cur.intent_id, "domain": cur.domain, "status": cur.status, "action": "idle_tick"}
+                        self.audit_ledger.append("tampered_intention_blocked", cur.intent_id, blocked, now_iso=ts)
+                        tamper_blocked.append(blocked)
                         continue
                     has_budget = self.gate.remaining_budget(ts) > 0
                     allowed = False
@@ -1469,6 +1483,11 @@ class RasenEngine:
                 with self.db_hub.transaction():
                     cur = self.cylinder.get(intent.intent_id)
                     if cur is None or cur.status not in ("formed", "watching"):
+                        continue
+                    if not self.seals.verify(cur):
+                        blocked = {"intent_id": cur.intent_id, "domain": cur.domain, "status": cur.status, "action": "idle_tick"}
+                        self.audit_ledger.append("tampered_intention_blocked", cur.intent_id, blocked, now_iso=ts)
+                        tamper_blocked.append(blocked)
                         continue
                     updated = self.cylinder.transition(
                         intent.intent_id,
@@ -1785,6 +1804,7 @@ class RasenEngine:
                 self.roi = RoiLedger(self.db_path, hub=self.db_hub)
                 if self.epoch_vault is not None:
                     self.epoch_vault._seal_fn = self.seals.seal
+                    self.epoch_vault._verify_seal_fn = self.seals.verify
         return result
 
     def create_loopback_server(
@@ -1983,16 +2003,26 @@ class RasenEngine:
     ) -> list[dict[str, Any]]:
         """Surface pending whisper thoughts relevant to the current conversation context."""
         resolved_notifications: list[TypedIntention] = []
-        if consume:
+        candidate_limit = top_k
+        # Keep ranked alternatives when another consumer wins before the write transaction.
+        if consume and isinstance(top_k, int) and not isinstance(top_k, bool) and top_k > 0:
+            candidate_limit = max(top_k, self.db_hub.fetchone(
+                "SELECT COUNT(*) FROM whisper_thoughts WHERE status = 'pending'"
+            )[0])
+        candidates = self.reservoir.surface_for_context(
+            context_text, domain=domain, top_k=candidate_limit, min_score=min_score, consume=False,
+        )
+        hits = candidates
+        if consume and candidates:
             ts = _utc_now_iso() if now_iso is None else now_iso
+            hits = []
             with self.db_hub.transaction():
-                hits = self.reservoir.surface_for_context(
-                    context_text,
-                    domain=domain,
-                    top_k=top_k,
-                    min_score=min_score,
-                    consume=True,
-                )
+                for thought, score in candidates:
+                    surfaced = self.reservoir.resolve_thought(thought.thought_id, status="surfaced", now_iso=ts)
+                    if surfaced is not None:
+                        hits.append((surfaced, score))
+                        if len(hits) == top_k:
+                            break
                 if hits:
                     consumed_intent_ids = list(
                         dict.fromkeys(thought.intent_id for thought, _ in hits)
@@ -2009,15 +2039,6 @@ class RasenEngine:
             for enacted in resolved_notifications:
                 self._notify_card_bridge_resolved(enacted, now_iso=ts)
                 self.kernel.hooks.emit("rasen.intention.resolved", enacted)
-        else:
-            hits = self.reservoir.surface_for_context(
-                context_text,
-                domain=domain,
-                top_k=top_k,
-                min_score=min_score,
-                consume=False,
-            )
-
         results: list[dict[str, Any]] = []
         for thought, score in hits:
             entry = thought.to_dict()

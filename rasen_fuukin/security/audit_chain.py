@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 import copy
 import hashlib
 import hmac
@@ -17,6 +18,8 @@ from typing import Any, Iterator, Mapping
 
 GENESIS_HASH: str = "0" * 64
 _ANCHOR_KEY_DOMAIN: bytes = b"rasen-audit-anchor"
+_SIDECAR_LOCKS: dict[str, threading.Lock] = {}
+_SIDECAR_LOCKS_GUARD = threading.Lock()
 
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS security_audit_chain (
@@ -184,35 +187,43 @@ class AuditChainLedger:
         tmp_path = sidecar.with_name(
             f".{sidecar.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
+        with _SIDECAR_LOCKS_GUARD:
+            path_lock = _SIDECAR_LOCKS.setdefault(os.path.normcase(str(sidecar.resolve())), threading.Lock())
+        with path_lock:
+            anchor_key = self._resolve_anchor_key()
+            state, existing = self._read_sidecar_anchor()
+            if (anchor_key is not None and state == "ok" and existing[0] > head_seq
+                    and hmac.compare_digest(compute_anchor_mac(anchor_key, existing[0], existing[1]).encode("ascii"), existing[2].encode("utf-8"))):
+                return
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                os.write(fd, payload)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            for attempt in range(8):
                 try:
-                    os.replace(tmp_path, sidecar)
-                    break
-                except PermissionError:
-                    if sys.platform != "win32" or attempt == 7:
-                        raise
-                    time.sleep(0.005 * (attempt + 1))
-            try:
-                os.chmod(sidecar, 0o600)
-            except OSError:
-                pass
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+                    os.write(fd, payload)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                for attempt in range(8):
+                    try:
+                        os.replace(tmp_path, sidecar)
+                        break
+                    except PermissionError:
+                        if sys.platform != "win32" or attempt == 7:
+                            raise
+                        time.sleep(0.005 * (attempt + 1))
+                try:
+                    os.chmod(sidecar, 0o600)
+                except OSError:
+                    pass
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
     def _read_sidecar_anchor(self) -> tuple[str, tuple[int, str, str] | None]:
         sidecar = self._sidecar_path()
@@ -321,6 +332,42 @@ class AuditChainLedger:
                 self._mem_conn.close()
                 self._mem_conn = None
 
+    def _check_append_anchor(self, conn: sqlite3.Connection, prev_seq: int, prev_hash: str, anchor_key: bytes | None) -> None:
+        anchor = conn.execute(
+            "SELECT head_seq, head_hash, mac FROM security_audit_anchor WHERE id = 1"
+        ).fetchone()
+        try:
+            valid = (
+                int(anchor[0]) == prev_seq and str(anchor[1]) == prev_hash
+                and (anchor_key is None or hmac.compare_digest(
+                    compute_anchor_mac(anchor_key, prev_seq, prev_hash), str(anchor[2])))
+            ) if anchor is not None else (prev_seq == 0 or self._allow_legacy_anchor_migration)
+            # Deferred writes survive only their active savepoints; rollback discards them.
+            pending = self._hub is not None and any(
+                isinstance(cb, partial) and cb.func == self._write_sidecar_anchor
+                and cb.args[:2] == (prev_seq, prev_hash)
+                for callbacks in self._hub._post_commit_stack for cb in callbacks
+            )
+            if anchor_key is not None and not self._is_memory and not pending:
+                state, data = self._read_sidecar_anchor()
+                if state == "missing":
+                    if prev_seq > 0 and not self._allow_legacy_anchor_migration:
+                        valid = False
+                else:
+                    valid = (
+                        valid
+                        and state == "ok"
+                        and data is not None
+                        and data[:2] == (prev_seq, prev_hash)
+                        and hmac.compare_digest(
+                            compute_anchor_mac(anchor_key, prev_seq, prev_hash), data[2]
+                        )
+                    )
+        except (TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError("Audit chain head does not match authenticated anchor; refusing append")
+
     def append(
         self,
         action: str,
@@ -353,6 +400,7 @@ class AuditChainLedger:
                     seq = int(row[0]) + 1
                     prev_hash = str(row[1])
 
+                self._check_append_anchor(conn, seq - 1, prev_hash, anchor_key)
                 entry_hash = compute_entry_hash(
                     seq=seq,
                     prev_hash=prev_hash,
@@ -377,7 +425,7 @@ class AuditChainLedger:
                 )
                 conn.execute(_UPSERT_ANCHOR_SQL, (seq, entry_hash, mac))
                 if anchor_key is not None and not self._is_memory:
-                    self._hub.on_post_commit(lambda: self._write_sidecar_anchor(seq, entry_hash, mac))
+                    self._hub.on_post_commit(partial(self._write_sidecar_anchor, seq, entry_hash, mac))
                 self._hub.on_post_commit(lambda: setattr(self, "_allow_legacy_anchor_migration", False))
         else:
             with self._lock:
@@ -394,6 +442,7 @@ class AuditChainLedger:
                             seq = int(row[0]) + 1
                             prev_hash = str(row[1])
 
+                        self._check_append_anchor(conn, seq - 1, prev_hash, anchor_key)
                         entry_hash = compute_entry_hash(
                             seq=seq,
                             prev_hash=prev_hash,
