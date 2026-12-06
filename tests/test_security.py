@@ -288,8 +288,10 @@ class TestAuditChainLedger(unittest.TestCase):
 
             # Cross-check exact SHA-256 chain formula independently.
             canonical_1 = json.dumps({"b": 2, "a": 1}, sort_keys=True, separators=(",", ":"))
-            raw_payload = (
-                f"1|{GENESIS_HASH}|origin_clamped|intent-1|{canonical_1}|2026-11-28T14:30:00+08:00"
+            raw_payload = json.dumps(
+                [1, GENESIS_HASH, "origin_clamped", "intent-1", canonical_1, "2026-11-28T14:30:00+08:00"],
+                separators=(",", ":"),
+                ensure_ascii=False,
             )
             expected_hash_1 = hashlib.sha256(raw_payload.encode("utf-8")).hexdigest()
             self.assertEqual(e1["entry_hash"], expected_hash_1)
@@ -369,6 +371,28 @@ class TestAuditChainLedger(unittest.TestCase):
                 ledger.verify_chain(),
                 {"ok": False, "checked": 1, "broken_seq": 2, "anchored": False},
             )
+
+    def test_field_boundary_tampering_cannot_preserve_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "boundary.db"
+            ledger = AuditChainLedger(db)
+            self.addCleanup(ledger.close)
+            entry = ledger.append("approve|L1", "proposal", {"note": "审批|通过"}, now_iso="now")
+            shifted = compute_entry_hash(
+                seq=entry["seq"], prev_hash=entry["prev_hash"], action="approve",
+                subject_id="L1|proposal", canonical_json=entry["detail_json"], now_iso="now",
+            )
+            expected = json.dumps(
+                [1, GENESIS_HASH, "approve|L1", "proposal", entry["detail_json"], "now"],
+                separators=(",", ":"), ensure_ascii=False,
+            )
+            self.assertEqual(entry["entry_hash"], hashlib.sha256(expected.encode("utf-8")).hexdigest())
+            self.assertNotEqual(entry["entry_hash"], shifted)
+            self.assertTrue(ledger.verify_chain()["ok"])
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("UPDATE security_audit_chain SET action = 'approve', subject_id = 'L1|proposal'")
+                conn.commit()
+            self.assertFalse(ledger.verify_chain()["ok"])
 
     def test_in_memory_ledger_works(self) -> None:
         ledger = AuditChainLedger(":memory:")

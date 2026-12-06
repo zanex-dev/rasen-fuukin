@@ -339,7 +339,15 @@ class IntentionCylinder:
             self._db_path = self._hub.db_path
 
         self._conn = self._hub.connection
-        self._hub.executescript(_SCHEMA_SQL)
+        with self._hub.transaction() as conn:
+            stmt = ""
+            for line in _SCHEMA_SQL.splitlines():
+                stmt += line + "\n"
+                if sqlite3.complete_statement(stmt):
+                    conn.execute(stmt)
+                    stmt = ""
+            if stmt.strip():
+                conn.execute(stmt)
 
     @property
     def hub(self) -> RasenSQLiteHub:

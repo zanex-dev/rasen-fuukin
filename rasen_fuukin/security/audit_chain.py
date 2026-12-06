@@ -68,7 +68,10 @@ def compute_entry_hash(
     now_iso: str,
 ) -> str:
     """Compute SHA-256 chain seal over a single audit record."""
-    payload = f"{seq}|{prev_hash}|{action}|{subject_id}|{canonical_json}|{now_iso}"
+    payload = json.dumps(
+        [seq, prev_hash, action, subject_id, canonical_json, now_iso],
+        separators=(",", ":"), ensure_ascii=False,
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -365,8 +368,8 @@ class AuditChainLedger:
                 )
                 conn.execute(_UPSERT_ANCHOR_SQL, (seq, entry_hash, mac))
                 if anchor_key is not None and not self._is_memory:
-                    self._write_sidecar_anchor(seq, entry_hash, mac)
-                self._allow_legacy_anchor_migration = False
+                    self._hub.on_post_commit(lambda: self._write_sidecar_anchor(seq, entry_hash, mac))
+                self._hub.on_post_commit(lambda: setattr(self, "_allow_legacy_anchor_migration", False))
         else:
             with self._lock:
                 with self._connection() as conn:

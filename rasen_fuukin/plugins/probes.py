@@ -124,36 +124,31 @@ class ProbeStateCache:
         self._hub = hub
 
     def get(self, key: str) -> dict[str, Any] | None:
-        with self._lock:
-            existing = self._entries.get(key)
-            if existing is not None:
-                return dict(existing)
-            if self._hub is None:
-                return None
-            if callable(getattr(self._hub, "fetchone", None)):
-                row = self._hub.fetchone(
-                    "SELECT value_json FROM probe_snapshots WHERE probe_key = ?",
-                    (key,),
-                )
-            elif callable(getattr(self._hub, "locked", None)):
-                with self._hub.locked() as conn:
-                    row = conn.execute(
-                        "SELECT value_json FROM probe_snapshots WHERE probe_key = ?",
-                        (key,),
-                    ).fetchone()
-            else:
-                row = self._hub.connection.execute(
+        if self._hub is None:
+            with self._lock:
+                existing = self._entries.get(key)
+                return dict(existing) if existing is not None else None
+        if callable(getattr(self._hub, "fetchone", None)):
+            row = self._hub.fetchone(
+                "SELECT value_json FROM probe_snapshots WHERE probe_key = ?",
+                (key,),
+            )
+        elif callable(getattr(self._hub, "locked", None)):
+            with self._hub.locked() as conn:
+                row = conn.execute(
                     "SELECT value_json FROM probe_snapshots WHERE probe_key = ?",
                     (key,),
                 ).fetchone()
-            if row is None:
-                return None
-            raw_json = row["value_json"] if isinstance(row, sqlite3.Row) else row[0]
-            parsed = json.loads(raw_json)
-            if not isinstance(parsed, dict):
-                return None
-            self._entries[key] = dict(parsed)
-            return dict(parsed)
+        else:
+            row = self._hub.connection.execute(
+                "SELECT value_json FROM probe_snapshots WHERE probe_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        raw_json = row["value_json"] if isinstance(row, sqlite3.Row) else row[0]
+        parsed = json.loads(raw_json)
+        return parsed if isinstance(parsed, dict) else None
 
     def set(
         self,
@@ -164,39 +159,39 @@ class ProbeStateCache:
         target: str = "",
     ) -> None:
         snapshot_copy = dict(snapshot)
-        with self._lock:
-            self._entries[key] = snapshot_copy
-            if self._hub is None:
-                return
-            value_json = json.dumps(
-                snapshot_copy,
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
+        if self._hub is None:
+            with self._lock:
+                self._entries[key] = snapshot_copy
+            return
+        value_json = json.dumps(
+            snapshot_copy,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        raw_digest = snapshot_copy.get("digest")
+        value_digest = (
+            raw_digest
+            if isinstance(raw_digest, str) and raw_digest
+            else _canonical_digest(snapshot_copy)
+        )
+        observed_at = _utc_now_iso()
+        with self._hub.transaction() as conn:
+            target_conn = conn if conn is not None else self._hub.connection
+            target_conn.execute(
+                """
+                INSERT INTO probe_snapshots (
+                    probe_key, intent_id, target, value_json, value_digest, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(probe_key) DO UPDATE SET
+                    intent_id = excluded.intent_id,
+                    target = excluded.target,
+                    value_json = excluded.value_json,
+                    value_digest = excluded.value_digest,
+                    observed_at = excluded.observed_at
+                """,
+                (key, intent_id, target, value_json, value_digest, observed_at),
             )
-            raw_digest = snapshot_copy.get("digest")
-            value_digest = (
-                raw_digest
-                if isinstance(raw_digest, str) and raw_digest
-                else _canonical_digest(snapshot_copy)
-            )
-            observed_at = _utc_now_iso()
-            with self._hub.transaction() as conn:
-                target_conn = conn if conn is not None else self._hub.connection
-                target_conn.execute(
-                    """
-                    INSERT INTO probe_snapshots (
-                        probe_key, intent_id, target, value_json, value_digest, observed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(probe_key) DO UPDATE SET
-                        intent_id = excluded.intent_id,
-                        target = excluded.target,
-                        value_json = excluded.value_json,
-                        value_digest = excluded.value_digest,
-                        observed_at = excluded.observed_at
-                    """,
-                    (key, intent_id, target, value_json, value_digest, observed_at),
-                )
 
     def clear(self) -> None:
         with self._lock:

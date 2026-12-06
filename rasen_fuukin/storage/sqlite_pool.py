@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 from urllib.parse import urlparse
 
 from rasen_fuukin.storage.migrations import SchemaMigrationStep, ensure_migrated
@@ -51,6 +51,7 @@ class RasenSQLiteHub:
 
         self._lock = threading.RLock()
         self._tx_depth = 0
+        self._post_commit_stack: list[list[Callable[[], None]]] = []
         self._closed = False
         self._migration_report: dict[str, Any] | None = None
 
@@ -130,9 +131,13 @@ class RasenSQLiteHub:
                 conn.execute("BEGIN IMMEDIATE;")
 
             self._tx_depth = depth + 1
+            self._post_commit_stack.append([])
             try:
                 yield conn
             except BaseException:
+                del self._post_commit_stack[depth:]
+                if self._closed:
+                    raise
                 self._tx_depth = depth
                 if use_savepoint:
                     try:
@@ -147,9 +152,16 @@ class RasenSQLiteHub:
                         pass
                 raise
             else:
+                if self._closed:
+                    return
                 self._tx_depth = depth
+                callbacks = self._post_commit_stack.pop()
                 if use_savepoint:
                     try:
+                        if depth == 0 and callbacks:
+                            raise sqlite3.OperationalError(
+                                "Post-commit callbacks require a hub-managed outer transaction"
+                            )
                         conn.execute(f"RELEASE SAVEPOINT {sp_name};")
                     except BaseException:
                         try:
@@ -158,6 +170,8 @@ class RasenSQLiteHub:
                         except sqlite3.DatabaseError:
                             pass
                         raise
+                    if depth > 0:
+                        self._post_commit_stack[-1].extend(callbacks)
                 elif conn.in_transaction:
                     try:
                         conn.execute("COMMIT;")
@@ -168,6 +182,31 @@ class RasenSQLiteHub:
                             except sqlite3.DatabaseError:
                                 pass
                         raise
+                    errors = []
+                    for callback in callbacks:
+                        try:
+                            callback()
+                        except BaseException as exc:
+                            errors.append(exc)
+                    if len(errors) == 1:
+                        raise errors[0]
+                    if errors:
+                        raise BaseExceptionGroup("Post-commit callbacks failed", errors)
+
+    def on_post_commit(self, callback: Callable[[], None]) -> None:
+        """Run after the outer hub commit, or immediately when no transaction is active."""
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+        with self._lock:
+            conn = self._require_conn()
+            if self._tx_depth == 0 and not conn.in_transaction:
+                callback()
+            elif self._post_commit_stack:
+                self._post_commit_stack[-1].append(callback)
+            else:
+                raise sqlite3.OperationalError(
+                    "Post-commit callbacks require a hub-managed outer transaction"
+                )
 
     def execute(
         self,
@@ -187,7 +226,10 @@ class RasenSQLiteHub:
 
     def executescript(self, script: str) -> sqlite3.Cursor:
         with self._lock:
-            return self._require_conn().executescript(script)
+            conn = self._require_conn()
+            if self._tx_depth > 0 or conn.in_transaction:
+                raise sqlite3.OperationalError("Cannot run executescript inside an active transaction")
+            return conn.executescript(script)
 
     def fetchone(
         self,
@@ -242,6 +284,7 @@ class RasenSQLiteHub:
                 finally:
                     self._conn = None
                     self._tx_depth = 0
+                    self._post_commit_stack.clear()
                     self._closed = True
 
     def close(self) -> None:

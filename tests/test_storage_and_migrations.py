@@ -150,6 +150,58 @@ class TestRasenSQLiteHub(unittest.TestCase):
             rows = hub.fetchall("SELECT id FROM items ORDER BY id;")
             self.assertEqual([r["id"] for r in rows], [1, 2, 3])
 
+    def test_post_commit_rejects_unmanaged_transactions_and_invalid_callbacks(self) -> None:
+        with RasenSQLiteHub(":memory:") as hub:
+            seen = []
+            hub.execute("CREATE TABLE marker (value TEXT)")
+            with self.assertRaises(TypeError):
+                hub.on_post_commit(None)
+            hub.execute("BEGIN")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "active transaction"):
+                hub.executescript("INSERT INTO marker VALUES ('script');")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "hub-managed"):
+                hub.on_post_commit(lambda: seen.append("raw"))
+            with self.assertRaisesRegex(sqlite3.OperationalError, "hub-managed"):
+                with hub.transaction() as conn:
+                    conn.execute("INSERT INTO marker VALUES ('savepoint')")
+                    hub.on_post_commit(lambda: seen.append("savepoint"))
+            self.assertTrue(hub.connection.in_transaction)
+            self.assertEqual(hub.fetchall("SELECT * FROM marker"), [])
+            hub.execute("ROLLBACK")
+            hub.on_post_commit(lambda: seen.append("immediate"))
+            self.assertEqual(seen, ["immediate"])
+
+    def test_close_rolls_back_and_discards_callbacks_without_revival(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "close.db"
+            seen = []
+            with RasenSQLiteHub(db) as hub:
+                hub.execute("CREATE TABLE marker (value TEXT)")
+                with hub.transaction() as conn:
+                    conn.execute("INSERT INTO marker VALUES ('uncommitted')")
+                    hub.on_post_commit(lambda: seen.append("closed"))
+                    hub.checkpoint_and_close()
+            self.assertEqual(seen, [])
+            with self.assertRaises(sqlite3.ProgrammingError):
+                hub.on_post_commit(lambda: seen.append("revived"))
+            with RasenSQLiteHub(db) as reopened:
+                self.assertEqual(reopened.fetchall("SELECT * FROM marker"), [])
+
+    def test_post_commit_error_propagates_after_commit_and_does_not_leak(self) -> None:
+        def fail() -> None:
+            raise OSError("side effect failed")
+
+        with RasenSQLiteHub(":memory:") as hub:
+            hub.execute("CREATE TABLE marker (value TEXT)")
+            with self.assertRaisesRegex(OSError, "side effect failed"):
+                with hub.transaction() as conn:
+                    conn.execute("INSERT INTO marker VALUES ('committed')")
+                    hub.on_post_commit(fail)
+            self.assertEqual(hub.fetchone("SELECT value FROM marker")[0], "committed")
+            with hub.transaction():
+                hub.on_post_commit(lambda: hub.execute("DELETE FROM marker"))
+            self.assertEqual(hub.fetchall("SELECT * FROM marker"), [])
+
     def test_concurrent_readers_and_writers_no_sqlite_busy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "concurrent.db"

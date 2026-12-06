@@ -374,7 +374,7 @@ def ensure_migrated(
         }
 
     if conn.in_transaction:
-        conn.commit()
+        raise SchemaMigrationError("Cannot run schema migrations inside an active transaction.")
 
     db_file = _resolve_file_db_path(conn, db_path)
     user_tables = _list_user_tables(conn)
