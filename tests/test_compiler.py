@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta
 import json
 import unittest
 import urllib.error
+from unittest.mock import Mock
 
 from rasen_fuukin.compiler import (
     CallableCompilerRunner,
@@ -79,6 +81,72 @@ class TestTorchPickerL0AndBanterGate(unittest.TestCase):
 class TestTorchPickerHeuristicExtraction(unittest.TestCase):
     def setUp(self) -> None:
         self.picker = TorchPicker(default_domain="proj")
+
+    def test_relative_duration_boundaries_and_fallback(self):
+        from rasen_fuukin.compiler.picker import _duration_to_timedelta, _zh_duration_to_timedelta
+
+        for convert, unit in ((_duration_to_timedelta, "minutes"), (_zh_duration_to_timedelta, "分钟")):
+            for amount in (float("nan"), float("inf"), float("-inf"), -3, 0, 0.00000000001):
+                with self.subTest(convert=convert.__name__, amount=amount):
+                    self.assertIsNone(convert(amount, unit))
+        invalid = ("-3小时后提醒我开会", "负三小时后提醒我开会", "负半小时后提醒我开会",
+                   "−3小时后提醒我开会", "二十三小时后提醒我开会", "0小时后提醒我开会",
+                   "0.00000000001分钟后提醒我", "in -3 hours remind me", "-3 hours later",
+                   "in 0 minutes remind me", "in 0.00000000001 minutes remind me")
+        valid = (("半小时后提醒我开会", 30), ("三天后记得交周报", 4320),
+                 ("两小时后检查部署", 120), ("3天后提交报告", 4320),
+                 ("1.5小时后提醒我", 90), ("20分钟后检查", 20),
+                 ("in 30 minutes remind me", 30), ("IN 30 MINUTES remind me", 30),
+                 ("999999天后提醒我", 3650 * 1440))
+        for runner, mode in ((None, "heuristic"), (Mock(complete_json=Mock(side_effect=RuntimeError("offline"))), "fallback")):
+            picker = TorchPicker(runner=runner)
+            for text in invalid:
+                with self.subTest(mode=mode, text=text):
+                    report = picker.compile_turn(text, now_iso=NOW_ISO)
+                    self.assertEqual(report.mode, mode)
+                    self.assertEqual(report.extracted, ())
+            for text, minutes in valid:
+                with self.subTest(mode=mode, text=text):
+                    report = picker.compile_turn(text, now_iso=NOW_ISO)
+                    self.assertEqual(len(report.extracted), 1)
+                    self.assertEqual(report.extracted[0].pin.not_before,
+                                     (datetime.fromisoformat(NOW_ISO) + timedelta(minutes=minutes)).isoformat())
+
+    def test_local_completion_statements_and_independent_future_actions(self):
+        rejected = ("已经完成了三天后要交的周报", "已经完成了两小时后要检查的部署",
+                    "已完成三天后要交的周报", "搞定了两小时后要发的邮件",
+                    "三天后要交的周报已经做完了", "三天后要交的周报已经完成了",
+                    "两小时后要检查的部署已经搞定了", "完成了三天后要交的周报")
+        preserved = (("周报尚未完成，三天后提醒我提交", "三天后", "提交"),
+                     ("已完成的报告明天归档", "明天", "归档"),
+                     ("明天提醒我检查是否已经完成部署", "明天", "检查"),
+                     ("Dec 1, 2026 submit report", "Dec 1, 2026", "submit report"),
+                     ("记得完成三天后要交的周报", "三天后", "周报"),
+                     ("请完成明天要交的报告", "明天", "报告"),
+                     ("帮我完成两小时后要发的邮件", "两小时后", "邮件"),
+                     ("计划完成三天后要交的周报", "三天后", "周报"))
+        old = TypedIntention(intent_id="old", domain="proj", title="提交周报", scope="test",
+                             pin=TriggerPin(kind="time_window", target="clock", predicate={}), status="watching")
+        for runner in (None, Mock(complete_json=Mock(side_effect=RuntimeError("offline")))):
+            picker = TorchPicker(runner=runner)
+            for text in rejected:
+                with self.subTest(text=text, fallback=runner is not None):
+                    self.assertEqual(picker.compile_turn(text, now_iso=NOW_ISO).extracted, ())
+            for text, expression, action in preserved:
+                with self.subTest(text=text, fallback=runner is not None):
+                    report = picker.compile_turn(text, now_iso=NOW_ISO)
+                    self.assertEqual(report.mode, "heuristic" if runner is None else "fallback")
+                    self.assertEqual(len(report.extracted), 1)
+                    self.assertEqual(report.extracted[0].pin.predicate["expression"], expression)
+                    self.assertIn(action, report.extracted[0].title)
+            for separator in ("。", "，"):
+                report = picker.compile_turn("周报已经完成了" + separator + "三天后提醒我写下周周报",
+                                             now_iso=NOW_ISO, active_intentions=(old,))
+                self.assertEqual(report.resolved_ids, ("old",))
+                self.assertEqual(len(report.extracted), 1)
+                self.assertIn("写下周周报", report.extracted[0].title)
+            report = picker.compile_turn("当部署完成时提醒我检查监控", now_iso=NOW_ISO)
+            self.assertEqual(report.extracted[0].pin.kind, "state_delta")
 
     def test_extract_time_window_zh_and_en(self) -> None:
         # Chinese relative day + clock

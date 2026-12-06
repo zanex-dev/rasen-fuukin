@@ -810,8 +810,9 @@ def render_markdown_report(result: Mapping[str, Any]) -> str:
     dimensions = result.get("dimensions") if isinstance(result.get("dimensions"), Mapping) else {}
 
     verdict = "PASS" if all_passed else "FAIL"
+    scorecard = {"v2": "Adversarial", "all": "Combined"}.get(result.get("suite_id"), "Virtual-Week")
     lines: list[str] = [
-        f"# {suite} v{version} Virtual-Week Scorecard",
+        f"# {suite} v{version} {scorecard} Scorecard",
         "",
         f"- **Verdict**: `{verdict}` ({passed}/{total} dimensions passed)",
         f"- **Score**: `{score:.1f} / 100.0`",
@@ -829,7 +830,13 @@ def render_markdown_report(result: Mapping[str, Any]) -> str:
         dim_score = float(entry.get("score", 0.0))
         day_label = str(entry.get("virtual_day", "-"))
         details = entry.get("details") if isinstance(entry.get("details"), Mapping) else {}
-        summary = ", ".join(f"{k}={v}" for k, v in details.items())
+        observations = []
+        for key, value in details.items():
+            rendered = str(value)
+            if result.get("suite_id") in ("v2", "all") and isinstance(value, (dict, list)) and len(rendered) > 160:
+                rendered = rendered[:157] + "..."
+            observations.append(f"{key}={rendered}")
+        summary = ", ".join(observations)
         summary = summary.replace("\\", "\\\\").replace("|", "\\|")
         summary = summary.replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>")
         lines.append(

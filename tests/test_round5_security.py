@@ -32,6 +32,8 @@ from rasen_fuukin.security.action_gate import (
     STATUS_PENDING,
     classify_action_command,
 )
+from rasen_fuukin.engine import RasenEngine
+from rasen_fuukin.security.vault import SecretVault, export_safe_bundle
 from rasen_fuukin.security.audit_chain import (
     AuditChainLedger,
     GENESIS_HASH,
@@ -63,6 +65,65 @@ def _send_raw_http(port: int, raw_request: bytes) -> tuple[int, dict[str, Any]]:
 
 
 class TestRound5ActionGate(unittest.TestCase):
+    def test_overwrite_import_preserves_audit_key_sources(self):
+        for source in ("vault_path", "vault", "ledger_vault", "ledger_path", "anchor_key"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                vault = SecretVault(root / "separate" / "vault.json")
+                options = {}
+                if source == "vault_path":
+                    options["vault_path"] = root / "separate" / "vault.json"
+                elif source == "vault":
+                    options["vault"] = vault
+                else:
+                    key_options = {"vault": vault} if source == "ledger_vault" else (
+                        {"vault_path": root / "separate" / "vault.json"} if source == "ledger_path"
+                        else {"anchor_key": b"custom audit key"})
+                    options["audit_ledger"] = AuditChainLedger(root / "engine.db", **key_options)
+                with RasenEngine(home=root, db_path=root / "engine.db", load_plugins=False, **options) as engine:
+                    chain = engine.audit_ledger
+                    key = chain._resolve_anchor_key()
+                    chain.append("before", "test", {}, now_iso="2026-12-07T00:00:00Z")
+                    bundle = root / "bundle.zip"
+                    engine.export_bundle(bundle)
+                    for failed in (False, True):
+                        old_hub = engine.db_hub
+                        if failed:
+                            with self.assertRaises(FileNotFoundError):
+                                engine.import_bundle(root / "missing.zip", overwrite=True)
+                        else:
+                            engine.import_bundle(bundle, overwrite=True)
+                        rebuilt = engine.audit_ledger
+                        self.assertIs(rebuilt._vault, chain._vault)
+                        self.assertEqual(rebuilt._vault_path, chain._vault_path)
+                        self.assertEqual(rebuilt._resolve_anchor_key(), key)
+                        self.assertIsNot(engine.db_hub, old_hub)
+                        self.assertTrue(old_hub.is_closed)
+                        self.assertIs(rebuilt._hub, engine.db_hub)
+                        self.assertTrue(rebuilt.verify_chain()["ok"])
+                        rebuilt.append("after", "test", {}, now_iso="2026-12-07T01:00:00Z")
+                        self.assertTrue(rebuilt.verify_chain()["ok"])
+
+    def test_overwrite_import_does_not_reanchor_corrupted_audit(self):
+        for corruption in ("UPDATE security_audit_chain SET detail_json = '{}' WHERE seq = 1",
+                           "UPDATE security_audit_anchor SET mac = 'invalid'"):
+            with self.subTest(corruption=corruption), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ledger = AuditChainLedger(root / "engine.db", anchor_key=b"custom anchor")
+                with RasenEngine(home=root, db_path=root / "engine.db", audit_ledger=ledger, load_plugins=False) as engine:
+                    ledger.append("before", "test", {"value": 1}, now_iso="2026-12-07T00:00:00Z")
+                    sidecar = ledger._sidecar_path()
+                    original = sidecar.read_bytes()
+                    with engine.db_hub.transaction() as conn:
+                        conn.execute(corruption)
+                    bundle = root / "corrupted.zip"
+                    export_safe_bundle(engine.db_path, bundle, master_key=engine._master_key)
+                    with engine.db_hub.transaction() as conn:
+                        conn.execute("CREATE TABLE changed_since_export (id INTEGER)")
+                    self.assertEqual(engine.import_bundle(bundle, overwrite=True)["status"], "overwritten")
+                    self.assertFalse(engine.audit_ledger.verify_chain()["ok"])
+                    self.assertEqual(sidecar.read_bytes(), original)
+
     def test_process_substitution_and_input_redirection_not_l0(self) -> None:
         for cmd in (
             "cat <(whoami)",

@@ -1153,6 +1153,7 @@ class EpochColdVault:
             skipped_reseal_ids: list[str] = []
             reseal_typed: list[TypedIntention] = []
             restored_monologue_ids: list[str] = []
+            skipped_monologues: list[str] = []
             skipped_active: list[str] = []
 
             with self._open_hot_db() as hot_conn:
@@ -1465,11 +1466,14 @@ class EpochColdVault:
                         col_sql = ", ".join(f'"{c}"' for c in cols)
                         placeholders = ", ".join("?" for _ in cols)
                         values = [_decode_sql_value(row_map[c]) for c in cols]
-                        hot_conn.execute(
-                            f'INSERT OR REPLACE INTO "{tbl}" ({col_sql}) VALUES ({placeholders})',
+                        cur = hot_conn.execute(
+                            f'INSERT OR IGNORE INTO "{tbl}" ({col_sql}) VALUES ({placeholders})',
                             values,
                         )
-                        restored_monologue_ids.append(str(mrec["monologue_id"]))
+                        if cur.rowcount > 0:
+                            restored_monologue_ids.append(str(mrec["monologue_id"]))
+                        else:
+                            skipped_monologues.append(str(mrec["monologue_id"]))
 
                     hot_conn.execute("COMMIT;")
                 except Exception:
@@ -1491,6 +1495,7 @@ class EpochColdVault:
                 "skipped_reseal_ids": skipped_reseal_ids,
                 "intention_ids": [item.intent_id for item in restored_typed],
                 "monologue_ids": restored_monologue_ids,
+                "skipped_monologues": skipped_monologues,
                 "skipped_active": skipped_active,
                 "skipped_active_count": len(skipped_active),
             }

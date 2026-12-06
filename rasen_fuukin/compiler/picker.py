@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
 import json
+import math
 import re
 from typing import Any
 
@@ -286,7 +287,7 @@ _EN_MONTH_DATE_RE = re.compile(
 )
 
 _EN_IN_DURATION_RE = re.compile(
-    r"\bin\s+(?P<amount>\d+(?:\.\d+)?|half\s+an?|an?)\s+"
+    r"(?<![\w.+−-])\bin\s+(?P<amount>\d+(?:\.\d+)?|half\s+an?|an?)\s+"
     r"(?P<unit>minutes?|mins?|hours?|hrs?|days?|weeks?)\b",
     re.IGNORECASE,
 )
@@ -307,6 +308,7 @@ _ZH_NUM_MAP: dict[str, float] = {
 }
 
 _ZH_AFTER_DURATION_RE = re.compile(
+    r"(?<![\d.＋+−负零〇半一二两三四五六七八九十百千万亿-])"
     r"(?P<amount>\d+(?:\.\d+)?|[半一二两三四五六七八九十])\s*"
     r"(?P<unit>分钟|个小时|小时|天|周|星期)[之以]?后"
 )
@@ -924,6 +926,14 @@ def _try_extract_time_window(
         return None
 
     expr, start_dt, end_dt, urgency, remainder = resolved
+    before, _, after = clause.partition(expr)
+    before = re.split(r"[，,]", before)[-1]
+    after = re.split(r"[，,]", after)[0]
+    if not _NEGATIVE_COMPLETION_RE.search(before + after) and (
+        re.search(r"(?:(?:已经|已)(?:完成|做完|搞定)了?|(?:完成|做完|搞定)了)\s*$", before)
+        or re.search(r"^(?:要.*?的|的).*?(?:已经|已)(?:完成|做完|搞定)了?\s*$", after)
+    ):
+        return None
     not_before = start_dt.isoformat()
     expires_at = end_dt.isoformat()
     title = _derive_title(remainder, fallback=clause)
@@ -1034,6 +1044,8 @@ def _resolve_time_expression(
             else:
                 amount = float(amount_raw)
             delta = _duration_to_timedelta(amount, match.group("unit").lower())
+            if delta is None:
+                return None
             start_dt = now_dt + delta
             window = max(timedelta(hours=1), min(delta, timedelta(hours=24)))
             end_dt = start_dt + window
@@ -1051,6 +1063,8 @@ def _resolve_time_expression(
             amount_raw = match.group("amount")
             amount = _ZH_NUM_MAP[amount_raw] if amount_raw in _ZH_NUM_MAP else float(amount_raw)
             delta = _zh_duration_to_timedelta(amount, match.group("unit"))
+            if delta is None:
+                return None
             start_dt = now_dt + delta
             window = max(timedelta(hours=1), min(delta, timedelta(hours=24)))
             end_dt = start_dt + window
@@ -1109,28 +1123,32 @@ def _valid_ymd(year: int, month: int, day: int) -> bool:
 _MAX_RELATIVE_DAYS = 3650
 
 
-def _duration_to_timedelta(amount: float, unit: str) -> timedelta:
-    if amount != amount or amount < 0 or amount == float("inf"):
-        raise ValueError(f"invalid relative duration amount: {amount}")
+def _duration_to_timedelta(amount: float, unit: str) -> timedelta | None:
+    if not math.isfinite(amount) or amount <= 0:
+        return None
     if unit.startswith("min"):
-        return timedelta(minutes=min(amount, _MAX_RELATIVE_DAYS * 24 * 60))
-    if unit.startswith(("hour", "hr")):
-        return timedelta(hours=min(amount, _MAX_RELATIVE_DAYS * 24))
-    if unit.startswith("day"):
-        return timedelta(days=min(amount, _MAX_RELATIVE_DAYS))
-    return timedelta(weeks=min(amount, _MAX_RELATIVE_DAYS / 7))
+        delta = timedelta(minutes=min(amount, _MAX_RELATIVE_DAYS * 24 * 60))
+    elif unit.startswith(("hour", "hr")):
+        delta = timedelta(hours=min(amount, _MAX_RELATIVE_DAYS * 24))
+    elif unit.startswith("day"):
+        delta = timedelta(days=min(amount, _MAX_RELATIVE_DAYS))
+    else:
+        delta = timedelta(weeks=min(amount, _MAX_RELATIVE_DAYS / 7))
+    return delta if delta > timedelta(0) else None
 
 
-def _zh_duration_to_timedelta(amount: float, unit: str) -> timedelta:
-    if amount != amount or amount < 0 or amount == float("inf"):
-        raise ValueError(f"invalid relative duration amount: {amount}")
+def _zh_duration_to_timedelta(amount: float, unit: str) -> timedelta | None:
+    if not math.isfinite(amount) or amount <= 0:
+        return None
     if unit == "分钟":
-        return timedelta(minutes=min(amount, _MAX_RELATIVE_DAYS * 24 * 60))
-    if unit in ("小时", "个小时"):
-        return timedelta(hours=min(amount, _MAX_RELATIVE_DAYS * 24))
-    if unit == "天":
-        return timedelta(days=min(amount, _MAX_RELATIVE_DAYS))
-    return timedelta(weeks=min(amount, _MAX_RELATIVE_DAYS / 7))
+        delta = timedelta(minutes=min(amount, _MAX_RELATIVE_DAYS * 24 * 60))
+    elif unit in ("小时", "个小时"):
+        delta = timedelta(hours=min(amount, _MAX_RELATIVE_DAYS * 24))
+    elif unit == "天":
+        delta = timedelta(days=min(amount, _MAX_RELATIVE_DAYS))
+    else:
+        delta = timedelta(weeks=min(amount, _MAX_RELATIVE_DAYS / 7))
+    return delta if delta > timedelta(0) else None
 
 
 def _apply_zh_clock(

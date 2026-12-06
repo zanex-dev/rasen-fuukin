@@ -150,8 +150,8 @@ class FuzetsuSandbox:
             }
 
     def status(self) -> dict[str, Any]:
+        now = self._clock()
         with self._lock:
-            now = self._clock()
             inflight = self.inflight_counts()
             targets = {target: dict(registered=target in self._probes,
                        inflight=inflight["by_target"].get(target, 0), stats=dict(state["stats"]),
@@ -171,7 +171,7 @@ class FuzetsuSandbox:
         return StagedBriefing(intent_id=intent_id, has_delta=False, delta_summary="", estimated_voi=0.0,
                               raw_facts={"probe_status": status, "target": target, **facts}, staged_at=now_iso)
 
-    def _finish(self, call: dict[str, Any], status: str, result: StagedBriefing | None = None) -> None:
+    def _finish(self, call: dict[str, Any], status: str, result: StagedBriefing | None = None, *, now: float = 0.0) -> None:
         # Every call has exactly one verdict, even when worker completion races cancellation.
         if call["status"] is not None:
             return
@@ -184,7 +184,7 @@ class FuzetsuSandbox:
         if state["generation"] == call["generation"] and status in ("ok", "timeout", "error", "invalid_result"):
             state["consecutive_timeouts"] = state["consecutive_timeouts"] + 1 if status == "timeout" else 0
             if status != "ok" and (call["half_open"] or state["consecutive_timeouts"] >= self._threshold):
-                state.update(circuit_state="open", cooldown_until=self._clock() + self._cooldown)
+                state.update(circuit_state="open", cooldown_until=now + self._cooldown)
             elif state["circuit_state"] == "closed" or call["half_open"]:
                 state.update(circuit_state="closed", cooldown_until=0.0)
         if status in ("timeout", "cancelled"):
@@ -202,6 +202,7 @@ class FuzetsuSandbox:
         staged_at = _native_str(now_iso)
         early_failure: tuple[str, dict[str, Any]] | None = None
         default_ready = False
+        now = self._clock()
         with self._lock:
             state = self._target(target)
             if self._closed:
@@ -214,7 +215,7 @@ class FuzetsuSandbox:
                     default_ready = True
                 else:
                     remaining = (
-                        max(0.0, state["cooldown_until"] - self._clock())
+                        max(0.0, state["cooldown_until"] - now)
                         if state["circuit_state"] == "open"
                         else 0.0
                     )
@@ -254,8 +255,13 @@ class FuzetsuSandbox:
 
         def _worker() -> None:
             phase = "snapshot"
+            status, result, finished_at = "error", None, now
             try:
                 isolated_intent = TypedIntention.from_dict(intent.to_dict())
+                with self._lock:
+                    if cancel.is_set() or self._closed:
+                        status = "cancelled"
+                        return
                 phase = "probe"
                 raw = probe_fn(isolated_intent, cancel) if cooperative else probe_fn(isolated_intent)
                 phase = "result"
@@ -270,9 +276,16 @@ class FuzetsuSandbox:
                 result = self._failure(intent_id, target, staged_at, status, phase=phase, reason=error,
                                        error=error, error_type=type(exc).__name__)
             finally:
-                with self._lock:
-                    del self._calls[cancel]
-                    self._finish(call, "timeout" if time.monotonic() >= deadline else status, result)
+                try:
+                    finished_at = self._clock()
+                except BaseException as exc:
+                    status = "error"
+                    result = self._failure(intent_id, target, staged_at, status,
+                                           phase="clock", error_type=type(exc).__name__)
+                finally:
+                    with self._lock:
+                        del self._calls[cancel]
+                        self._finish(call, "timeout" if time.monotonic() >= deadline else status, result, now=finished_at)
 
         try:
             threading.Thread(target=_worker, name="fuzetsu-probe", daemon=True).start()
@@ -282,9 +295,16 @@ class FuzetsuSandbox:
                 if state["generation"] == generation:
                     state["half_open_inflight"] = False
             raise
-        call["wake"].wait(max(0.0, deadline - time.monotonic()))
+        timed_out = not call["wake"].wait(max(0.0, deadline - time.monotonic()))
+        timeout_now = now
+        if timed_out:
+            try:
+                timeout_now = self._clock()
+            except BaseException:
+                timeout_now = now
         with self._lock:
-            self._finish(call, "timeout")
+            if timed_out:
+                self._finish(call, "timeout", now=timeout_now)
             final_status = call["status"]
             final_result = call["result"]
         if final_status in ("ok", "error", "invalid_result") and final_result is not None:

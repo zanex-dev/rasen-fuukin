@@ -144,6 +144,31 @@ def _insert_intention_row(
 
 
 class TestEpochVaultRound5(unittest.TestCase):
+    def test_restore_monologues_preserves_existing_hot_rows(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany("INSERT INTO monologues VALUES (?, ?, 'consumed', ?, ?)",
+                             [(mid, "cold", "2025-01-01T00:00:00Z", "2025-01-01T00:00:00Z")
+                              for mid in ("conflict", "clean")])
+            conn.commit()
+            vault = EpochColdVault(self.db_path, self.vault_dir)
+            epoch = vault.seal_epoch(older_than_days=14, now_iso="2026-12-07T00:00:00Z")
+            live = ("conflict", "live", "pending", None, "2026-12-07T00:00:00Z")
+            conn.execute("INSERT INTO monologues VALUES (?, ?, ?, ?, ?)", live)
+            conn.commit()
+            restored = vault.restore_epoch(epoch["epoch_id"])
+            self.assertEqual(conn.execute("SELECT * FROM monologues WHERE monologue_id='conflict'").fetchone(), live)
+            self.assertEqual(restored["restored_monologues"], 1)
+            self.assertEqual(restored["monologue_ids"], ["clean"])
+            self.assertEqual(restored["skipped_monologues"], ["conflict"])
+            self.assertEqual(conn.execute("SELECT body, status FROM monologues WHERE monologue_id='clean'").fetchone(),
+                             ("cold", "consumed"))
+            again = vault.restore_epoch(epoch["epoch_id"])
+            self.assertEqual(again["restored_monologues"], 0)
+            self.assertEqual(set(again["skipped_monologues"]), {"conflict", "clean"})
+        finally:
+            conn.close()
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)

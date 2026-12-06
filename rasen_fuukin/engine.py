@@ -448,6 +448,11 @@ class RasenEngine:
                     self.db_path, hub=self.db_hub, vault=self.vault if use_audit_vault else None,
                 )
             )
+            self._audit_key_source = {
+                "vault": self.audit_ledger._vault,
+                "vault_path": self.audit_ledger._vault_path,
+                "anchor_key": self.audit_ledger._explicit_anchor_key,
+            }
 
             self.presence: FlowPresenceTracker = presence if presence is not None else FlowPresenceTracker()
 
@@ -1800,7 +1805,9 @@ class RasenEngine:
                     card_bridge=active_card_bridge,
                     hub=self.db_hub,
                 )
-                self.audit_ledger = AuditChainLedger(self.db_path, hub=self.db_hub)
+                self.audit_ledger = AuditChainLedger(
+                    self.db_path, hub=self.db_hub, **self._audit_key_source,
+                )
                 self.seals = IntentionSealStore(
                     self.db_path,
                     self._master_key,
@@ -1813,6 +1820,34 @@ class RasenEngine:
                 if self.epoch_vault is not None:
                     self.epoch_vault._seal_fn = self.seals.seal
                     self.epoch_vault._verify_seal_fn = self.seals.verify
+        if replacing_self and result["status"] == "overwritten":
+            import hmac
+            import tempfile
+            from rasen_fuukin.security.audit_chain import compute_anchor_mac
+
+            anchor_key = self.audit_ledger._resolve_anchor_key()
+            verification = self.audit_ledger.verify_chain()
+            with self.db_hub.locked() as conn:
+                anchor = conn.execute(
+                    "SELECT a.head_seq, a.head_hash, a.mac FROM security_audit_anchor a "
+                    "JOIN security_audit_chain c ON c.seq = a.head_seq AND c.entry_hash = a.head_hash "
+                    "WHERE a.id = 1 AND c.seq = (SELECT MAX(seq) FROM security_audit_chain)"
+                ).fetchone()
+            if (verification.get("reason") == "anchor_mismatch" and anchor is not None
+                    and verification["checked"] == anchor[0] and anchor_key is not None and hmac.compare_digest(
+                compute_anchor_mac(anchor_key, anchor[0], anchor[1]), anchor[2],
+            )):
+                sidecar = self.audit_ledger._sidecar_path()
+                fd, temporary = tempfile.mkstemp(dir=sidecar.parent, prefix=f".{sidecar.name}.", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump(dict(zip(("head_seq", "head_hash", "mac"), anchor)), handle, sort_keys=True)
+                        handle.write("\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, sidecar)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
         return result
 
     def create_loopback_server(

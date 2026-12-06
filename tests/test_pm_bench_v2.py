@@ -49,6 +49,8 @@ class PMBenchV2Tests(unittest.TestCase):
             self.assertEqual(result["version"], "2.0")
             self.assertEqual(tuple(result["dimensions"]), names)
             self.assertEqual(result["total_dimensions"], len(names))
+            self.assertTrue(result["all_passed"], result["dimensions"])
+            self.assertEqual(result["score"], 100.0)
             for name, entry in result["dimensions"].items():
                 self.assertEqual(entry["name"], name)
                 self.assertTrue(entry["checks"])
@@ -64,7 +66,12 @@ class PMBenchV2Tests(unittest.TestCase):
             self.assertEqual(result["all_passed"], all(e["passed"] for e in result["dimensions"].values()))
             self.assertEqual(result["verdict"], "PASS" if result["all_passed"] else "FAIL")
             self.assertEqual(result["score"], round(sum(e["score"] for e in result["dimensions"].values()) / len(names), 2))
+            original = json.dumps(result, sort_keys=True)
             report = render_markdown_report(result)
+            self.assertEqual(json.dumps(result, sort_keys=True), original)
+            title = "Adversarial" if result["suite_id"] == "v2" else "Combined"
+            self.assertTrue(report.startswith(f"# PM-Bench v2.0 {title} Scorecard\n"))
+            self.assertTrue(all(len(line) < 1800 for line in report.splitlines()))
             self.assertIn("| Dimension | Virtual Day | Status | Score | Key Observation |", report)
             rows = [line for line in report.splitlines() if line.startswith("| `")]
             self.assertEqual(len(rows), len(names))
@@ -76,6 +83,7 @@ class PMBenchV2Tests(unittest.TestCase):
         self.assertTrue(all(len(re.findall(r"(?<!\\)\|", row)) == 6
                             for row in report.splitlines() if row.startswith("| `")))
         del self.v2["dimensions"][V2_BENCHMARK_DIMENSIONS[0]]["details"]["escape"]
+        self.assertTrue(render_markdown_report(self.v1).startswith("# PM-Bench v1.0 Virtual-Week Scorecard\n"))
 
     def test_metrics_match_real_observations(self):
         noise = self.v2["dimensions"]["noise_false_positive"]

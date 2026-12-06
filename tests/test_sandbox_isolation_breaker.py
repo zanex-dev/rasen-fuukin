@@ -119,6 +119,130 @@ class SandboxIsolationTests(unittest.TestCase):
             self.assertEqual(future.result(0.5).raw_facts["probe_status"], "timeout")
             release.set(); self.idle(sandbox)
 
+    def test_snapshot_cancellation_prevents_probe_start(self):
+        for operation in ("close", "unregister_probe", "timeout"):
+            release, entered = self.event(), self.event()
+            class Blocking(dict):
+                def __deepcopy__(self, memo):
+                    entered.set()
+                    release.wait()
+                    return {}
+            sandbox = self.sandbox(default_timeout_sec=0.1)
+            item = intent()
+            item.pin.predicate["slow"] = Blocking()
+            probe = Mock(return_value={})
+            sandbox.register_probe("ci", probe)
+            future = self.pool.submit(sandbox.stage, item, NOW)
+            self.assertTrue(entered.wait(1))
+            if operation != "timeout":
+                getattr(sandbox, operation)(*(["ci"] if operation == "unregister_probe" else []))
+            self.assertEqual(future.result(1).raw_facts["probe_status"],
+                             "timeout" if operation == "timeout" else "cancelled")
+            release.set()
+            self.idle(sandbox)
+            probe.assert_not_called()
+
+    def test_injected_clock_never_holds_sandbox_lock(self):
+        for operation in ("status", "stage", "finish"):
+            entered, release = self.event(), self.event()
+            def clock():
+                if not entered.is_set() and (operation != "finish" or threading.current_thread().name == "fuzetsu-probe"):
+                    entered.set()
+                    release.wait()
+                return 100.0
+            sandbox = self.sandbox(clock=clock, default_timeout_sec=1)
+            sandbox.register_probe("ci", lambda _: {})
+            sandbox.register_probe("other", lambda _: {})
+            future = self.pool.submit(sandbox.status if operation == "status" else sandbox.stage,
+                                      *(() if operation == "status" else (intent(), NOW)))
+            try:
+                self.assertTrue(entered.wait(1))
+                other = self.pool.submit(sandbox.stage, intent("other"), NOW)
+                self.assertFalse(other.result(0.5).has_delta)
+                self.pool.submit(sandbox.close).result(0.5)
+            finally:
+                release.set()
+            future.result(1)
+
+    def test_clock_error_during_finish_releases_worker_and_wakes_waiter(self):
+        def clock():
+            if threading.current_thread().name == "fuzetsu-probe":
+                raise RuntimeError("broken clock")
+            return 100.0
+        sandbox = self.sandbox(clock=clock, timeout_circuit_threshold=1)
+        sandbox.register_probe("ci", Mock(side_effect=ValueError("probe failed")))
+        future = self.pool.submit(sandbox.stage, intent(), NOW)
+        facts = future.result(1).raw_facts
+        self.assertEqual((facts["probe_status"], facts["phase"], facts["error_type"]),
+                         ("error", "clock", "RuntimeError"))
+        self.idle(sandbox)
+        sandbox.close()
+
+    def test_woken_stage_never_calls_injected_clock_again(self):
+        for outcome in ("ok", "cancelled"):
+            with self.subTest(outcome=outcome):
+                clock_release, probe_release, entered = self.event(), self.event(), self.event()
+                calls = [0]
+                def clock():
+                    if threading.current_thread().name != "fuzetsu-probe":
+                        calls[0] += 1
+                        if calls[0] > 1:
+                            clock_release.wait()
+                    return 100.0
+                def probe(_):
+                    entered.set()
+                    if outcome != "ok":
+                        probe_release.wait()
+                    return {}
+                sandbox = self.sandbox(clock=clock, default_timeout_sec=0.1)
+                sandbox.register_probe("ci", probe)
+                future = self.pool.submit(sandbox.stage, intent(), NOW)
+                try:
+                    self.assertTrue(entered.wait(1))
+                    if outcome == "cancelled":
+                        sandbox.close()
+                    facts = future.result(0.5).raw_facts
+                    self.assertEqual(facts.get("probe_status", "ok"), outcome)
+                    self.assertEqual(calls[0], 1)
+                finally:
+                    sandbox.close()
+                    clock_release.set()
+                    probe_release.set()
+                self.idle(sandbox)
+
+    def test_timeout_longer_than_cooldown_keeps_full_cooldown(self):
+        for mode in ("default", "advancing", "raising"):
+            with self.subTest(mode=mode):
+                release = self.event()
+                now, reads = [100.0], [0]
+                def clock():
+                    if threading.current_thread().name != "fuzetsu-probe":
+                        reads[0] += 1
+                        if mode == "raising" and reads[0] == 2:
+                            raise RuntimeError("timeout clock failed")
+                    return now[0]
+                def probe(_):
+                    if mode == "advancing":
+                        now[0] += 1.0
+                    release.wait()
+                    return {}
+                sandbox = self.sandbox(default_timeout_sec=0.15, timeout_circuit_threshold=1,
+                                       timeout_circuit_cooldown_sec=0.1,
+                                       clock=time.monotonic if mode == "default" else clock)
+                probe_calls = Mock(side_effect=probe)
+                sandbox.register_probe("ci", probe_calls)
+                try:
+                    self.check(sandbox, "timeout")
+                    facts = self.check(sandbox, "circuit_open")
+                    self.assertGreater(facts["remaining_sec"], 0)
+                    self.assertEqual(probe_calls.call_count, 1)
+                    if mode != "default":
+                        self.assertAlmostEqual(facts["remaining_sec"], 0.1)
+                        self.assertEqual(reads[0], 3)
+                finally:
+                    release.set()
+                    self.idle(sandbox)
+
     def test_circuit_budget_and_unique_half_open_success(self):
         now, block = [100.0], [self.event()]
         entered = self.event()
