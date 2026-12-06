@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -24,6 +25,8 @@ from rasen_fuukin.cylinder.matcher import (
     unpack_f32_cosine,
 )
 from rasen_fuukin.storage import RasenSQLiteHub
+
+logger = logging.getLogger(__name__)
 
 _ACTIVE_PIN_STATUSES: tuple[str, ...] = ("formed", "watching")
 _CANCELLABLE_STATUSES: tuple[str, ...] = ("formed", "watching", "staged")
@@ -574,6 +577,7 @@ class IntentionCylinder:
         *,
         status: str | Sequence[str] | None = None,
         domain: str | None = None,
+        skip_corrupted: bool = False,
     ) -> list[TypedIntention]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -598,7 +602,15 @@ class IntentionCylinder:
                 f"SELECT * FROM intentions {where} ORDER BY urgency DESC, salience DESC, created_at ASC, intent_id ASC",
                 params,
             ).fetchall()
-        return [self._row_to_intention(row) for row in rows]
+        intentions: list[TypedIntention] = []
+        for row in rows:
+            try:
+                intentions.append(self._row_to_intention(row))
+            except (ValueError, TypeError, KeyError) as exc:
+                if not skip_corrupted:
+                    raise
+                logger.warning("Skipping corrupted intention %s: %s", row["intent_id"], exc)
+        return intentions
 
     def get_transitions(self, intent_id: str) -> list[dict[str, Any]]:
         with self._hub.locked():
@@ -1026,7 +1038,11 @@ class IntentionCylinder:
             ).fetchall()
 
             for row in rows:
-                intent = self._row_to_intention(row)
+                try:
+                    intent = self._row_to_intention(row)
+                except (ValueError, TypeError, KeyError) as exc:
+                    logger.warning("Skipping corrupted intention %s during self-cancellation: %s", row["intent_id"], exc)
+                    continue
                 matched_cue: str | None = None
                 for cue in intent.cancel_cues:
                     cue_norm = _normalize_phrase(cue)

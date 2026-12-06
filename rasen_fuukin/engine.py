@@ -399,102 +399,82 @@ class RasenEngine:
         self._similarity_fn = _resolve_similarity_fn(self.kernel.get_provider("matcher"))
 
         self.db_hub: RasenSQLiteHub = RasenSQLiteHub(self.db_path, auto_migrate=True)
-        self.cylinder: IntentionCylinder = IntentionCylinder(
-            self.db_path,
-            hub=self.db_hub,
-            owns_hub=True,
-        )
-        self.sandbox: FuzetsuSandbox = (
-            sandbox
-            if sandbox is not None
-            else FuzetsuSandbox(default_timeout_sec=default_timeout_sec)
-        )
-        self.builtin_probes_attached: bool = False
-        loaded_plugin_names = set(self.kernel.status().get("loaded_plugins", ()))
-        if load_plugins and "builtin_probes" in loaded_plugin_names:
-            from rasen_fuukin.plugins.probes import attach_builtin_probes
-
-            attach_builtin_probes(self.sandbox, hub=self.db_hub)
-            self.builtin_probes_attached = True
-
-        self.reservoir: ThoughtReservoir = ThoughtReservoir(
-            self.db_path,
-            similarity_fn=self._similarity_fn,
-            hub=self.db_hub,
-        )
-        self.gate: VoICalibrationGate = VoICalibrationGate(
-            self.db_path,
-            max_daily_budget=max_daily_budget,
-            default_threshold=default_threshold,
-            card_bridge=self.card_bridge,
-            hub=self.db_hub,
-        )
-        self.trust_guard: OriginTrustGuard = (
-            trust_guard if trust_guard is not None else OriginTrustGuard()
-        )
-        self.circuit_breaker: RunawayCircuitBreaker = (
-            circuit_breaker
-            if circuit_breaker is not None
-            else RunawayCircuitBreaker()
-        )
-        has_explicit_home = (
-            home is not None
-            or kernel is not None
-            or (env is not None and ENV_HOME in env)
-            or (env is None and ENV_HOME in os.environ)
-        )
-        if vault is not None:
-            self.vault: SecretVault = vault
-        elif vault_path is not None:
-            self.vault = SecretVault(vault_path)
-        elif not has_explicit_home and db_path is not None and not self._is_memory_db:
-            self.vault = SecretVault(Path(self.db_path).parent / DEFAULT_VAULT_FILENAME)
-        else:
-            self.vault = SecretVault(self.home / DEFAULT_VAULT_FILENAME)
-
-        use_audit_vault = (
-            not self._is_memory_db or vault is not None or vault_path is not None
-        )
-        self.audit_ledger: AuditChainLedger = (
-            audit_ledger
-            if audit_ledger is not None
-            else AuditChainLedger(
-                self.db_path,
-                hub=self.db_hub,
-                vault=self.vault if use_audit_vault else None,
+        try:
+            self.cylinder: IntentionCylinder = IntentionCylinder(self.db_path, hub=self.db_hub, owns_hub=True)
+            self.sandbox: FuzetsuSandbox = (
+                sandbox if sandbox is not None else FuzetsuSandbox(default_timeout_sec=default_timeout_sec)
             )
-        )
+            self.builtin_probes_attached: bool = False
+            loaded_plugin_names = set(self.kernel.status().get("loaded_plugins", ()))
+            if load_plugins and "builtin_probes" in loaded_plugin_names:
+                from rasen_fuukin.plugins.probes import attach_builtin_probes
 
-        self.presence: FlowPresenceTracker = (
-            presence if presence is not None else FlowPresenceTracker()
-        )
+                attach_builtin_probes(self.sandbox, hub=self.db_hub)
+                self.builtin_probes_attached = True
 
-        self._picker_auto_wired: bool = False
-        if picker is not None:
-            self.picker: TorchPicker = picker
-        else:
-            resolved_runner: CompilerRunnerProtocol | None = compiler_runner
-            if resolved_runner is None:
-                flash_endpoint = (self.vault.get_secret("flash_endpoint") or "").strip()
-                if flash_endpoint:
-                    flash_api_key = self.vault.get_secret("flash_api_key") or ""
-                    flash_model = (
-                        self.vault.get_secret("flash_model") or ""
-                    ).strip() or "flash"
-                    resolved_runner = HttpOpenAICompatRunner(
-                        flash_endpoint,
-                        api_key=flash_api_key,
-                        model=flash_model,
-                    )
-                    self._picker_auto_wired = True
-                else:
-                    kernel_runner = self.kernel.get_provider("compiler_runner")
-                    if kernel_runner is not None:
-                        resolved_runner = kernel_runner
+            self.reservoir: ThoughtReservoir = ThoughtReservoir(
+                self.db_path, similarity_fn=self._similarity_fn, hub=self.db_hub,
+            )
+            self.gate: VoICalibrationGate = VoICalibrationGate(
+                self.db_path,
+                max_daily_budget=max_daily_budget,
+                default_threshold=default_threshold,
+                card_bridge=self.card_bridge,
+                hub=self.db_hub,
+            )
+            self.trust_guard: OriginTrustGuard = trust_guard if trust_guard is not None else OriginTrustGuard()
+            self.circuit_breaker: RunawayCircuitBreaker = (
+                circuit_breaker if circuit_breaker is not None else RunawayCircuitBreaker()
+            )
+            has_explicit_home = (
+                home is not None
+                or kernel is not None
+                or (env is not None and ENV_HOME in env)
+                or (env is None and ENV_HOME in os.environ)
+            )
+            if vault is not None:
+                self.vault: SecretVault = vault
+            elif vault_path is not None:
+                self.vault = SecretVault(vault_path)
+            elif not has_explicit_home and db_path is not None and not self._is_memory_db:
+                self.vault = SecretVault(Path(self.db_path).parent / DEFAULT_VAULT_FILENAME)
+            else:
+                self.vault = SecretVault(self.home / DEFAULT_VAULT_FILENAME)
+
+            use_audit_vault = not self._is_memory_db or vault is not None or vault_path is not None
+            self.audit_ledger: AuditChainLedger = (
+                audit_ledger if audit_ledger is not None else AuditChainLedger(
+                    self.db_path, hub=self.db_hub, vault=self.vault if use_audit_vault else None,
+                )
+            )
+
+            self.presence: FlowPresenceTracker = presence if presence is not None else FlowPresenceTracker()
+
+            self._picker_auto_wired: bool = False
+            if picker is not None:
+                self.picker: TorchPicker = picker
+            else:
+                resolved_runner: CompilerRunnerProtocol | None = compiler_runner
+                if resolved_runner is None:
+                    flash_endpoint = (self.vault.get_secret("flash_endpoint") or "").strip()
+                    if flash_endpoint:
+                        flash_api_key = self.vault.get_secret("flash_api_key") or ""
+                        flash_model = (
+                            self.vault.get_secret("flash_model") or ""
+                        ).strip() or "flash"
+                        resolved_runner = HttpOpenAICompatRunner(
+                            flash_endpoint,
+                            api_key=flash_api_key,
+                            model=flash_model,
+                        )
                         self._picker_auto_wired = True
-            self.picker = TorchPicker(runner=resolved_runner)
+                    else:
+                        kernel_runner = self.kernel.get_provider("compiler_runner")
+                        if kernel_runner is not None:
+                            resolved_runner = kernel_runner
+                            self._picker_auto_wired = True
+                self.picker = TorchPicker(runner=resolved_runner)
 
-        if seals is not None:
             raw_key = getattr(seals, "_master_key", None)
             if isinstance(raw_key, (bytes, bytearray)) and raw_key:
                 self._master_key: bytes = bytes(raw_key)
@@ -502,86 +482,71 @@ class RasenEngine:
                 self._master_key = secrets.token_bytes(32)
             else:
                 self._master_key = self.vault.get_or_create_master_key()
-            self.seals: IntentionSealStore = seals
-        else:
-            if (
-                self._is_memory_db
-                and not has_explicit_home
-                and vault is None
-                and vault_path is None
-            ):
-                self._master_key = secrets.token_bytes(32)
+            self.seals: IntentionSealStore = (
+                seals if seals is not None else IntentionSealStore(self.db_path, self._master_key, hub=self.db_hub)
+            )
+
+            self.action_gate: ActionProposalGate = (
+                action_gate if action_gate is not None else ActionProposalGate(self.db_path, hub=self.db_hub)
+            )
+            from rasen_fuukin.plugins.epoch_vault import (
+                ENV_EPOCH_VAULT_DIR,
+                EpochColdVault,
+                resolve_epoch_vault_dir,
+            )
+            from rasen_fuukin.plugins.roi_ledger import RoiLedger
+            from rasen_fuukin.plugins.thermal_radar import ThermalRadar
+
+            self.roi: RoiLedger = (
+                roi if roi is not None else RoiLedger(self.db_path, hub=self.db_hub)
+            )
+            if epoch_vault is not None:
+                self.epoch_vault: EpochColdVault | None = epoch_vault
+            elif self._is_memory_db:
+                self.epoch_vault = None
             else:
-                self._master_key = self.vault.get_or_create_master_key()
-            self.seals = IntentionSealStore(
-                self.db_path,
-                self._master_key,
-                hub=self.db_hub,
-            )
-
-        self.action_gate: ActionProposalGate = (
-            action_gate
-            if action_gate is not None
-            else ActionProposalGate(self.db_path, hub=self.db_hub)
-        )
-        from rasen_fuukin.plugins.epoch_vault import (
-            ENV_EPOCH_VAULT_DIR,
-            EpochColdVault,
-            resolve_epoch_vault_dir,
-        )
-        from rasen_fuukin.plugins.roi_ledger import RoiLedger
-        from rasen_fuukin.plugins.thermal_radar import ThermalRadar
-
-        self.roi: RoiLedger = (
-            roi
-            if roi is not None
-            else RoiLedger(
-                ":memory:" if self._is_memory_db else self.db_path,
-                hub=self.db_hub,
-            )
-        )
-        if epoch_vault is not None:
-            self.epoch_vault: EpochColdVault | None = epoch_vault
-        elif self._is_memory_db:
-            self.epoch_vault = None
-        else:
-            env_map = os.environ if env is None else env
-            env_vault = (env_map.get(ENV_EPOCH_VAULT_DIR) or "").strip()
-            if epoch_vault_dir is not None:
-                resolved_epoch_dir = resolve_epoch_vault_dir(
-                    self,
-                    vault_dir=epoch_vault_dir,
-                    env=env,
+                env_map = os.environ if env is None else env
+                env_vault = (env_map.get(ENV_EPOCH_VAULT_DIR) or "").strip()
+                if epoch_vault_dir is not None:
+                    resolved_epoch_dir = resolve_epoch_vault_dir(
+                        self,
+                        vault_dir=epoch_vault_dir,
+                        env=env,
+                    )
+                elif env_vault:
+                    resolved_epoch_dir = resolve_epoch_vault_dir(self, env=env)
+                elif not has_explicit_home and db_path is not None:
+                    resolved_epoch_dir = (Path(self.db_path).parent / "epoch_vault").resolve()
+                else:
+                    resolved_epoch_dir = resolve_epoch_vault_dir(self, env=env)
+                self.epoch_vault = EpochColdVault(
+                    self.db_path,
+                    resolved_epoch_dir,
+                    seal_fn=self.seals.seal,
                 )
-            elif env_vault:
-                resolved_epoch_dir = resolve_epoch_vault_dir(self, env=env)
-            elif not has_explicit_home and db_path is not None:
-                resolved_epoch_dir = (Path(self.db_path).parent / "epoch_vault").resolve()
+
+            if thermal_radar is not None:
+                self.thermal_radar: ThermalRadar = thermal_radar
+            elif not has_explicit_home and db_path is not None and not self._is_memory_db:
+                self.thermal_radar = ThermalRadar(Path(self.db_path).parent)
             else:
-                resolved_epoch_dir = resolve_epoch_vault_dir(self, env=env)
-            self.epoch_vault = EpochColdVault(
-                self.db_path,
-                resolved_epoch_dir,
-                seal_fn=self.seals.seal,
-            )
+                self.thermal_radar = ThermalRadar(self.home)
+            self._last_thermal_snapshot: dict[str, Any] | None = None
 
-        if thermal_radar is not None:
-            self.thermal_radar: ThermalRadar = thermal_radar
-        elif not has_explicit_home and db_path is not None and not self._is_memory_db:
-            self.thermal_radar = ThermalRadar(Path(self.db_path).parent)
-        else:
-            self.thermal_radar = ThermalRadar(self.home)
-        self._last_thermal_snapshot: dict[str, Any] | None = None
-
-        self.tray_controller: RasenTrayController | None = tray_controller
-        self._owner_thread_id: int = threading.get_ident()
-        self._dispatch_lock: threading.Lock = threading.Lock()
-        self._warmup_matcher_graph()
+            self.tray_controller: RasenTrayController | None = tray_controller
+            self._owner_thread_id: int = threading.get_ident()
+            self._dispatch_lock: threading.Lock = threading.Lock()
+            self._warmup_matcher_graph()
+        except BaseException:
+            self.db_hub.checkpoint_and_close()
+            if self._auto_card_bridge is not None:
+                self._auto_card_bridge.close()
+            raise
 
     def _warmup_matcher_graph(self) -> None:
         """Warm up the matcher co-occurrence graph from persisted intentions and thoughts."""
         for item in self.cylinder.list_intentions(
-            status=("formed", "watching", "staged")
+            status=("formed", "watching", "staged"), skip_corrupted=True
         ):
             self._observe_matcher_tags(item.tags)
         for item in self.reservoir.list_thoughts(status="pending"):
@@ -753,8 +718,9 @@ class RasenEngine:
         """Resolve an intention (enacted requires non-empty evidence_note)."""
         ts = _utc_now_iso() if now_iso is None else now_iso
         with self.db_hub.transaction():
+            existing = self.cylinder.get(intent_id)
+            had_valid_seal = existing is not None and self.seals.verify(existing)
             if status == "enacted":
-                existing = self.cylinder.get(intent_id)
                 if (
                     existing is not None
                     and existing.status == "enacted"
@@ -782,11 +748,13 @@ class RasenEngine:
                     ts,
                     evidence_note=evidence_note or None,
                 )
-            self.seals.seal(updated, now_iso=ts)
+            if had_valid_seal:
+                self.seals.seal(updated, now_iso=ts)
             self.audit_ledger.append(
                 "resolve_intention",
                 updated.intent_id,
-                {"status": updated.status, "reason": reason},
+                {"status": updated.status, "reason": reason,
+                 **({"seal_preserved_invalid": True} if not had_valid_seal else {})},
                 now_iso=ts,
             )
         if updated.status == "enacted":
@@ -814,11 +782,17 @@ class RasenEngine:
 
         sanitized_content, redacted_count = sanitize_text(content)
         with self.db_hub.transaction():
+            valid_seal_ids = {
+                item.intent_id for item in self.cylinder.list_intentions(
+                    status=("formed", "watching", "staged"), skip_corrupted=True
+                ) if self.seals.verify(item)
+            }
             cancelled: list[TypedIntention] = list(
                 self.cylinder.scan_self_cancellations(sanitized_content, ts)
             )
             for item in cancelled:
-                self.seals.seal(item, now_iso=ts)
+                if item.intent_id in valid_seal_ids:
+                    self.seals.seal(item, now_iso=ts)
         cancelled_id_set: set[str] = {item.intent_id for item in cancelled}
 
         compiled: list[TypedIntention] = []
@@ -829,7 +803,7 @@ class RasenEngine:
         if auto_compile:
             active_intentions = [
                 item
-                for item in self.cylinder.list_intentions()
+                for item in self.cylinder.list_intentions(skip_corrupted=True)
                 if item.status not in _TERMINAL_STATUSES
             ]
             compile_report = self.picker.compile_turn(
@@ -847,6 +821,7 @@ class RasenEngine:
                 with self.db_hub.transaction():
                     existing = self.cylinder.get(resolved_id)
                     if existing is not None and existing.status not in _TERMINAL_STATUSES:
+                        had_valid_seal = self.seals.verify(existing)
                         updated = self.cylinder.transition(
                             resolved_id,
                             "self_cancelled",
@@ -854,7 +829,8 @@ class RasenEngine:
                             ts,
                             detail={"compiler_mode": compile_mode},
                         )
-                        self.seals.seal(updated, now_iso=ts)
+                        if had_valid_seal:
+                            self.seals.seal(updated, now_iso=ts)
                         cancelled.append(updated)
                         cancelled_id_set.add(resolved_id)
 
@@ -1065,7 +1041,7 @@ class RasenEngine:
         """Re-arm repeatable ``staged`` intentions back to ``watching`` after cooldown."""
         ts = _utc_now_iso() if now_iso is None else now_iso
         now_epoch = _iso_to_epoch(ts)
-        staged_items = self.cylinder.list_intentions(status="staged")
+        staged_items = self.cylinder.list_intentions(status="staged", skip_corrupted=True)
         if not staged_items:
             return []
 
@@ -1130,6 +1106,13 @@ class RasenEngine:
                 cur = self.cylinder.get(item.intent_id)
                 if cur is None or cur.status != "staged":
                     continue
+                if not self.seals.verify(cur):
+                    self.audit_ledger.append(
+                        "tampered_intention_blocked", cur.intent_id,
+                        {"domain": cur.domain, "status": cur.status, "action": "repeatable_rearm"},
+                        now_iso=ts,
+                    )
+                    continue
                 updated = self.cylinder.transition(
                     item.intent_id,
                     "watching",
@@ -1173,45 +1156,37 @@ class RasenEngine:
         )
 
         with self.db_hub.transaction():
-            pre_eval_active = self.cylinder.list_intentions(status=("formed", "watching"))
-            pre_eval_active_ids = {item.intent_id for item in pre_eval_active}
+            pre_eval_active = self.cylinder.list_intentions(status=("formed", "watching"), skip_corrupted=True)
             pre_eval_valid_ids = {
                 item.intent_id
                 for item in pre_eval_active
                 if self.seals.verify(item)
             }
+            last_log_id = self.db_hub.fetchone("SELECT COALESCE(MAX(log_id), 0) FROM transition_log")[0]
             due_intentions = self.cylinder.evaluate_due_pins(
                 ts,
                 events=events,
                 state_map=state_map,
                 probe_targets=self.sandbox.registered_targets(),
             )
-            if pre_eval_active_ids:
+            if pre_eval_valid_ids:
                 for term_item in self.cylinder.list_intentions(
-                    status=("expired", "self_cancelled")
+                    status=("expired", "self_cancelled"), skip_corrupted=True
                 ):
-                    if term_item.intent_id not in pre_eval_active_ids:
-                        continue
                     if term_item.intent_id in pre_eval_valid_ids:
                         self.seals.seal(term_item, now_iso=ts)
-                    if term_item.status == "self_cancelled":
-                        transitions = self.cylinder.get_transitions(term_item.intent_id)
-                        last_tr = transitions[-1] if transitions else None
-                        if (
-                            last_tr is not None
-                            and last_tr.get("reason") == "invalid_pin"
-                        ):
-                            self.audit_ledger.append(
-                                "pin_invalid_isolated",
-                                term_item.intent_id,
-                                {
-                                    "domain": term_item.domain,
-                                    "status": term_item.status,
-                                    "reason": "invalid_pin",
-                                    "detail": last_tr.get("detail", {}),
-                                },
-                                now_iso=ts,
-                            )
+            for row in self.db_hub.fetchall(
+                "SELECT t.intent_id, i.domain, i.status, t.detail_json FROM transition_log t "
+                "JOIN intentions i ON i.intent_id = t.intent_id "
+                "WHERE t.log_id > ? AND t.reason = 'invalid_pin' ORDER BY t.log_id",
+                (last_log_id,),
+            ):
+                self.audit_ledger.append(
+                    "pin_invalid_isolated", row["intent_id"],
+                    {"domain": row["domain"], "status": row["status"], "reason": "invalid_pin",
+                     "detail": json.loads(row["detail_json"])},
+                    now_iso=ts,
+                )
 
         break_seal: list[dict[str, Any]] = []
         whisper_pool: list[dict[str, Any]] = []
@@ -1930,6 +1905,13 @@ class RasenEngine:
         """Settle a staged parent inside the transaction that consumed its last whisper."""
         parent = self.cylinder.get(intent_id)
         if parent is None or parent.status != "staged":
+            return None
+        if not self.seals.verify(parent):
+            self.audit_ledger.append(
+                "tampered_intention_blocked", parent.intent_id,
+                {"domain": parent.domain, "status": parent.status, "action": "finish_surfaced_intention"},
+                now_iso=now_iso,
+            )
             return None
         if parent.pin.predicate.get("repeatable"):
             rearmed = self.cylinder.transition(
