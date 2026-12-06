@@ -56,6 +56,7 @@ _SAFE_INNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _PATH_LOCKS: dict[str, Any] = {}
 _PATH_LOCKS_LOCK = threading.Lock()
+_THREAD_LOCK_DEPTH = threading.local()
 
 __all__ = [
     "AAD_INTENTION",
@@ -284,9 +285,20 @@ class SecretVault:
     @contextmanager
     def _exclusive(self):
         path = self.vault_path.resolve()
+        norm_path = os.path.normcase(str(path))
         with _PATH_LOCKS_LOCK:
-            lock = _PATH_LOCKS.setdefault(os.path.normcase(str(path)), threading.RLock())
+            lock = _PATH_LOCKS.setdefault(norm_path, threading.RLock())
         with lock:
+            if not hasattr(_THREAD_LOCK_DEPTH, "paths"):
+                _THREAD_LOCK_DEPTH.paths = {}
+            depths = _THREAD_LOCK_DEPTH.paths
+            if depths.get(norm_path, 0) > 0:
+                depths[norm_path] += 1
+                try:
+                    yield
+                finally:
+                    depths[norm_path] -= 1
+                return
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 lock_file = open(str(path) + ".lock", "a+b")
@@ -300,9 +312,6 @@ class SecretVault:
                 if os.name == "nt":
                     import msvcrt
 
-                    if os.fstat(lock_file.fileno()).st_size == 0:
-                        lock_file.write(b"\0")
-                        lock_file.flush()
                     lock_file.seek(0)
                     while True:
                         try:
@@ -316,9 +325,11 @@ class SecretVault:
                     import fcntl
 
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                depths[norm_path] = 1
                 try:
                     yield
                 finally:
+                    del depths[norm_path]
                     if os.name == "nt":
                         lock_file.seek(0)
                         msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)

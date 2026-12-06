@@ -21,7 +21,6 @@ import select
 import socket
 import sys
 import threading
-import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Mapping
@@ -569,20 +568,21 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
     def process_request(self, request: socket.socket, client_address: Any) -> None:
         if not self._request_slots.acquire(blocking=False):
             try:
-                budget = min(self.request_timeout, 0.2)
-                deadline = time.monotonic() + budget
-                request.settimeout(budget)
+                if isinstance(request, socket.socket):
+                    ready, _, _ = select.select([request], [], [], 0.01)
+                    if ready:
+                        request.setblocking(False)
+                        try:
+                            request.recv(65536)
+                        except BlockingIOError:
+                            pass
+                request.settimeout(0.05)
                 body = b'{"ok":false,"error":"busy"}'
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
                     b"Connection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
                     + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
                 )
-                request.shutdown(socket.SHUT_WR)
-                # Bound Win32 cleanup to the same deadline; recv is nonblocking.
-                if select.select([request], [], [], max(0.0, deadline - time.monotonic()))[0]:
-                    request.setblocking(False)
-                    request.recv(MAX_REQUEST_BODY_BYTES)
             except OSError:
                 return
             finally:

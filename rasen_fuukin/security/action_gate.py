@@ -400,6 +400,13 @@ def classify_action_command(command: str) -> tuple[str, str]:
     if _SHELL_ENV_EXPANSION_RE.search(raw):
         return "L1", "command contains shell variable expansion and requires approval (L1)"
 
+    if re.match(r"""^(?:"[^"]*"|'[^']*')[^ \t\r\n]""", raw):
+        return "L1", "quoted executable target concatenation requires explicit approval (L1)"
+
+    raw_target = tokens[0].strip().strip('"').strip("'")
+    if any(char in raw_target for char in "/\\:") or raw_target.lower() != prog or "." in raw_target:
+        return "L1", "explicit path or scripted executable target requires explicit approval (L1)"
+
     # 10. Strict L0 read-only allowlist
     if prog in _L0_DIRECT_COMMANDS:
         return "L0", f"readonly allowlisted command '{prog}'"

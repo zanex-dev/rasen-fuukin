@@ -8,6 +8,7 @@ import math
 import re
 from typing import Any, Protocol, runtime_checkable
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -91,6 +92,34 @@ class CallableCompilerRunner:
         return parse_json_object(raw)
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
+        source, target = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if target.scheme.lower() not in {"http", "https"}:
+            fp.close()
+            raise urllib.error.URLError("Refusing redirect to non-HTTP(S) scheme")
+        if source.scheme.lower() == "https" and target.scheme.lower() == "http":
+            fp.close()
+            raise urllib.error.URLError("Refusing HTTPS-to-HTTP redirect")
+        source_origin, target_origin = (
+            (url.scheme.lower(), (url.hostname or "").lower(),
+             url.port if url.port is not None else (443 if url.scheme.lower() == "https" else 80))
+            for url in (source, target)
+        )
+        cross_origin = source_origin != target_origin
+        sensitive = {"authorization", "proxy-authorization", "cookie"}
+        if cross_origin and any(name.lower() in sensitive for name, _ in req.header_items()):
+            fp.close()
+            raise urllib.error.URLError("Refusing cross-origin redirect with credentials")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if cross_origin and redirected is not None:
+            for name, _ in redirected.header_items():
+                if name.lower() in sensitive:
+                    redirected.remove_header(name)
+        return redirected
+
+
 class HttpOpenAICompatRunner:
     """Stdlib-only OpenAI-compatible chat completions JSON runner."""
 
@@ -139,7 +168,7 @@ class HttpOpenAICompatRunner:
         self.timeout_sec = timeout_val
         self.temperature = temp_val
         self._extra_headers = dict(extra_headers) if extra_headers is not None else {}
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener if opener is not None else urllib.request.build_opener(_SafeRedirectHandler()).open
 
     def __repr__(self) -> str:
         has_key = bool(self._api_key)
