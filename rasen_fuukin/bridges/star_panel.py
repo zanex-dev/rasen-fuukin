@@ -12,12 +12,19 @@ server, and unit-test environments never incur a GUI import overhead.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
+import json
 import logging
 from pathlib import Path
+import sys
 from typing import Any
+import uuid
 
+from rasen_fuukin.core.contracts import LOCKED_DOMAINS, TriggerPin, TypedIntention
+from rasen_fuukin.daemon.runner import _is_pid_alive, _read_lock_metadata
 from rasen_fuukin.engine import RasenEngine
 
 logger = logging.getLogger(__name__)
@@ -142,6 +149,8 @@ class StarPanelBridgePlugin:
         self._last_radar_state: dict[str, Any] = {}
         self._radar_updated_at: str = ""
         self._radar_events_count: int = 0
+        self._in_radar_tick = False
+        self._security_summary: dict[str, Any] | None = None
 
     @property
     def engine(self) -> RasenEngine:
@@ -155,6 +164,7 @@ class StarPanelBridgePlugin:
         if self._owns_engine and self._engine is not None:
             self._engine.close()
             self._engine = None
+            self._security_summary = None
 
     def add_refresh_listener(self, fn: Callable[[], Any]) -> None:
         """Register a headless or UI callback invoked whenever panel state mutates."""
@@ -178,11 +188,26 @@ class StarPanelBridgePlugin:
         """Public trigger invoking all registered UI refresh hooks."""
         return self._trigger_ui_refresh()
 
+    def _daemon_snapshot(self, home: Path) -> dict[str, Any]:
+        lock_path = home / "rasen_daemon.lock"
+        try:
+            metadata = _read_lock_metadata(lock_path) or {}
+        except UnicodeError:
+            metadata = {}
+        pid = metadata.get("pid")
+        return {
+            "running": _is_pid_alive(pid),
+            "pid": pid if type(pid) is int and pid > 0 else None,
+            "started_at": metadata.get("started_at"),
+        }
+
     def collect_deck_snapshot(self, *, now_iso: str | None = None) -> dict[str, Any]:
         """Collect a JSON-serializable state snapshot for the Rasen-Fuukin deck."""
         ts = _utc_now_iso() if now_iso is None else now_iso
         eng = self.engine
-        status = eng.status(now_iso=ts)
+        status = eng.status(now_iso=ts, include_integrity=False)
+        security = self._security_summary or self.verify_security()
+        approvals = [row for row in eng.list_action_proposals() if row["tier"] == "L1"]
 
         raw_intentions = list(eng.cylinder.list_intentions())
         intent_summaries = [_summarize_intention(item) for item in raw_intentions]
@@ -266,6 +291,16 @@ class StarPanelBridgePlugin:
             "tracked_sessions": int(raw_thermal.get("tracked_sessions", 0) or 0),
         }
 
+        radar_state = dict(self._last_radar_state)
+        radar_block = {
+            **thermal_block,
+            "last_state": radar_state,
+            "updated_at": self._radar_updated_at,
+            "events_count": self._radar_events_count,
+            "phase": radar_state.get("phase", "idle"),
+            "remaining_ttl_sec": radar_state.get("remaining_ttl_sec", thermal_block["remaining_ttl_sec"]),
+        }
+
         return {
             "plugin": PLUGIN_NAME,
             "tab_id": TAB_ID,
@@ -297,16 +332,12 @@ class StarPanelBridgePlugin:
             "economics": economics_block,
             "cold_vault": cold_vault_block,
             "thermal": thermal_block,
-            "radar": {
-                "last_state": dict(self._last_radar_state),
-                "updated_at": self._radar_updated_at,
-                "events_count": self._radar_events_count,
-                "thermal_state": thermal_block["thermal_state"],
-                "remaining_ttl_sec": thermal_block["remaining_ttl_sec"],
-                "cache_safe_ttl_sec": thermal_block["cache_safe_ttl_sec"],
-                "cooling_fraction": thermal_block["cooling_fraction"],
-                "cliff_level": thermal_block["cliff_level"],
-            },
+            "radar": radar_block,
+            "daemon": self._daemon_snapshot(eng.home),
+            "approvals": {"pending_count": len(approvals), "items": approvals},
+            "audit": dict(security["audit"]),
+            "seals": dict(security["seals"]),
+            "security_checked_at": security["checked_at"],
             "card_bridge_connected": bool(status.get("card_bridge_connected", False)),
             "kernel": dict(status.get("kernel", {})),
         }
@@ -316,7 +347,10 @@ class StarPanelBridgePlugin:
 
     def build_header_badge(self, *, now_iso: str | None = None) -> str:
         """Format a compact status badge for the host star-panel header."""
-        snap = self.collect_deck_snapshot(now_iso=now_iso)
+        return self._format_header_badge(self.collect_deck_snapshot(now_iso=now_iso))
+
+    @staticmethod
+    def _format_header_badge(snap: Mapping[str, Any]) -> str:
         active = snap["intentions"]["active_count"]
         staged = snap["intentions"]["staged_count"]
         whispers = snap["whispers"]["pending_count"]
@@ -410,18 +444,40 @@ class StarPanelBridgePlugin:
 
         return markers
 
-    def _radar_markers_callback(self, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
-        now_iso = _kwargs.get("now_iso") if isinstance(_kwargs.get("now_iso"), str) else None
+    def _radar_markers_callback(
+        self, state: Any = None, ttl_sec: float | None = None, **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        if state is not None:
+            return [{
+                "fraction": 190.0 / float(ttl_sec or 250.0),
+                "color": THEME["accent_azur"],
+                "tag": "rasen_cooldown",
+            }]
+        now_iso = kwargs.get("now_iso") if isinstance(kwargs.get("now_iso"), str) else None
         return self.build_radar_markers(now_iso=now_iso)
 
     def _on_radar_state_changed(self, state: Any = None, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        if isinstance(state, Mapping):
-            self._last_radar_state = dict(state)
-        elif state is not None:
-            self._last_radar_state = {"state": str(state)}
+        if state is not None:
+            to_dict = getattr(state, "to_dict", None)
+            if isinstance(state, Mapping):
+                reading = dict(state)
+            elif callable(to_dict):
+                reading = dict(to_dict())
+            elif is_dataclass(state) and not isinstance(state, type):
+                reading = asdict(state)
+            else:
+                reading = {"state": str(state)}
+            if "remaining_sec" in reading:
+                reading.setdefault("remaining_ttl_sec", reading["remaining_sec"])
+            self._last_radar_state = reading
         self._radar_updated_at = _utc_now_iso()
         self._radar_events_count += 1
-        self._trigger_ui_refresh()
+        was_in_radar_tick = self._in_radar_tick
+        self._in_radar_tick = True
+        try:
+            self._trigger_ui_refresh()
+        finally:
+            self._in_radar_tick = was_in_radar_tick
         return {
             "last_state": dict(self._last_radar_state),
             "updated_at": self._radar_updated_at,
@@ -486,6 +542,137 @@ class StarPanelBridgePlugin:
             self._trigger_ui_refresh()
         return hits
 
+    def act_on_whisper(self, thought_id: str, feedback: str) -> dict[str, Any] | None:
+        """Apply feedback to one selected whisper and refresh when it changes."""
+        normalized = _FEEDBACK_ALIASES.get(feedback.strip().lower(), feedback)
+        result = self.engine.act_on_whisper(thought_id, normalized)
+        if result is not None:
+            self._trigger_ui_refresh()
+        return result
+
+    def quick_ingest(
+        self, text: str, *, domain: str = "proj", pin_direct: bool = False,
+    ) -> dict[str, Any]:
+        """Compile text with the picker or commit an immediately due time pin."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("请输入要拾火或钉入的内容")
+        if domain not in LOCKED_DOMAINS:
+            raise ValueError(f"Invalid domain {domain!r}; expected one of: {LOCKED_DOMAINS}")
+        text = text.strip()
+        if pin_direct:
+            intent = self.engine.commit_intention(
+                TypedIntention(
+                    intent_id=f"intent_{uuid.uuid4().hex}",
+                    domain=domain,
+                    title=text,
+                    scope=TAB_ID,
+                    pin=TriggerPin("time_window", "clock", {}, not_before=_utc_now_iso()),
+                ),
+                origin_trust="user_verified",
+            )
+            result = {"ok": True, "intention": intent.to_dict()}
+        else:
+            result = self.engine.ingest_turn(text, domain=domain)
+        self._trigger_ui_refresh()
+        return result
+
+    def run_manual_tick(self) -> dict[str, Any]:
+        result = self.engine.idle_tick()
+        self._trigger_ui_refresh()
+        return result
+
+    def decide_proposal(self, proposal_id: str, *, approve: bool) -> dict[str, Any]:
+        result = self.engine.decide_action(proposal_id, approve=approve, actor="star_panel")
+        self._trigger_ui_refresh()
+        return result
+
+    def verify_security(self) -> dict[str, Any]:
+        """Recheck the audit chain and seals and cache the results for the deck."""
+        eng = self.engine
+        audit = eng.verify_audit()
+        seals = eng.verify_seals()
+        self._security_summary = {"audit": audit, "seals": seals, "checked_at": _utc_now_iso()}
+        result = {"audit": dict(audit), "seals": dict(seals), "checked_at": self._security_summary["checked_at"]}
+        return result
+
+    def _status_lines(self, *_args: Any, **_kwargs: Any) -> list[str]:
+        snap = self.collect_deck_snapshot()
+        daemon = snap["daemon"]
+        daemon_status = f"运行中 PID {daemon['pid']}" if daemon["running"] else "未运行"
+        return [
+            f"  ● 螺旋风琴  {self._format_header_badge(snap)} | "
+            f"Daemon {daemon_status} | L1 待审批 {snap['approvals']['pending_count']}"
+        ]
+
+    def register_hooks(self, bus: Any, kernel: Any = None) -> list[Any]:
+        """Attach the status renderer to a host bus or a Rasen kernel."""
+        event = "render_status_lines"
+        on = getattr(bus, "on", None)
+        if callable(on):
+            return [on(event, self._status_lines)]
+        register = getattr(bus, "register", None)
+        if not callable(register):
+            register = getattr(bus, "register_hooks", None)
+        if callable(register):
+            register(event, self._status_lines)
+        return []
+
+    @staticmethod
+    def _configure_cli(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "action", nargs="?", default="status",
+            choices=("status", "tick", "resolve", "approve", "reject"),
+        )
+        parser.add_argument("target_id", nargs="?", help="意图或审批 ID")
+        parser.add_argument("--json", action="store_true", help="格式化 JSON 输出")
+
+    def register_cli(self, subparsers: Any) -> Any:
+        """Register `rasen` on the host CLI or local kernel."""
+        add_parser = getattr(subparsers, "add_parser", None)
+        if callable(add_parser):
+            parser = add_parser("rasen", help="查看或操作螺旋风琴控制台")
+            self._configure_cli(parser)
+            parser.set_defaults(func=self._print_cli_result)
+            return parser
+        register = getattr(subparsers, "register_cli", None)
+        if callable(register):
+            return register("rasen", self.handle_cli, help_text="查看或操作螺旋风琴控制台")
+        return None
+
+    def _cli_result(self, args: argparse.Namespace) -> dict[str, Any]:
+        action = args.action
+        target_id = args.target_id
+        if action in ("status", "tick"):
+            if target_id is not None:
+                raise ValueError(f"rasen {action} 不接受目标 ID")
+            return self.collect_deck_snapshot() if action == "status" else self.run_manual_tick()
+        if not target_id:
+            raise ValueError(f"rasen {action} 需要目标 ID")
+        if action == "resolve":
+            return self.resolve_intention(target_id)
+        if action in ("approve", "reject"):
+            return self.decide_proposal(target_id, approve=action == "approve")
+        raise ValueError(f"未知的 rasen 操作 {action!r}")
+
+    def _print_cli_result(self, args: argparse.Namespace) -> int:
+        try:
+            result = self._cli_result(args)
+        except (KeyError, ValueError) as exc:
+            print(f"rasen {args.action} 失败：{exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2 if args.json else None))
+        return 0
+
+    def handle_cli(
+        self, cmd: str | Sequence[str] | None = None, args: argparse.Namespace | None = None,
+    ) -> dict[str, Any] | int | None:
+        if args is not None:
+            return self._print_cli_result(args) if cmd == TAB_ID else None
+        parser = argparse.ArgumentParser(prog=TAB_ID)
+        self._configure_cli(parser)
+        argv = [cmd] if isinstance(cmd, str) else list(cmd or ())
+        return self._cli_result(parser.parse_args(argv))
+
     def _build_tk_tab(self, parent: Any) -> Any:
         """Lazily import tkinter and construct the Rasen-Fuukin star-panel tab."""
         import tkinter as tk  # Lazy GUI import — zero top-level tkinter coupling
@@ -505,9 +692,10 @@ class StarPanelBridgePlugin:
             font=("Segoe UI", 11, "bold"),
         ).pack(side="left")
 
-        status_var = tk.StringVar(value="就绪")
-        summary_var = tk.StringVar(value="加载中...")
-        radar_var = tk.StringVar(value="雷达: idle")
+        status_var = tk.StringVar(master=root_frame, value="就绪")
+        summary_var = tk.StringVar(master=root_frame, value="加载中...")
+        radar_var = tk.StringVar(master=root_frame, value="雷达: idle")
+        metrics_var = tk.StringVar(master=root_frame)
 
         # Metrics card
         metrics_card = tk.Frame(
@@ -538,6 +726,26 @@ class StarPanelBridgePlugin:
             anchor="w",
         ).pack(fill="x", pady=(2, 0))
 
+        tk.Label(
+            metrics_card,
+            textvariable=metrics_var,
+            fg=THEME["fg_muted"],
+            bg=THEME["bg_card"],
+            font=("Consolas", 8),
+            anchor="w",
+        ).pack(fill="x")
+
+        ingest_bar = tk.Frame(root_frame, bg=THEME["bg_root"])
+        ingest_bar.pack(fill="x", pady=(0, 8))
+        ingest_entry = tk.Entry(
+            ingest_bar,
+            bg=THEME["bg_panel"],
+            fg=THEME["fg_primary"],
+            insertbackground=THEME["fg_primary"],
+            relief="flat",
+        )
+        ingest_entry.pack(side="left", fill="x", expand=True, ipady=3)
+
         # Intentions cylinder card
         intent_card = tk.Frame(
             root_frame,
@@ -549,7 +757,7 @@ class StarPanelBridgePlugin:
         )
         intent_card.pack(fill="both", expand=True, pady=(0, 8))
 
-        intent_title_var = tk.StringVar(value="活跃音筒意图 (0)")
+        intent_title_var = tk.StringVar(master=root_frame, value="活跃音筒意图 (0)")
         tk.Label(
             intent_card,
             textvariable=intent_title_var,
@@ -566,6 +774,7 @@ class StarPanelBridgePlugin:
             fg=THEME["fg_primary"],
             selectbackground=THEME["accent_azur"],
             selectforeground=THEME["bg_root"],
+            exportselection=False,
             borderwidth=0,
             highlightthickness=0,
             font=("Consolas", 9),
@@ -584,9 +793,9 @@ class StarPanelBridgePlugin:
             padx=8,
             pady=6,
         )
-        whisper_card.pack(fill="both", expand=True)
+        whisper_card.pack(fill="both", expand=True, pady=(0, 8))
 
-        whisper_title_var = tk.StringVar(value="耳语蓄水池 (0)")
+        whisper_title_var = tk.StringVar(master=root_frame, value="耳语蓄水池 (0)")
         tk.Label(
             whisper_card,
             textvariable=whisper_title_var,
@@ -603,6 +812,7 @@ class StarPanelBridgePlugin:
             fg=THEME["fg_primary"],
             selectbackground=THEME["accent_crimson"],
             selectforeground=THEME["fg_primary"],
+            exportselection=False,
             borderwidth=0,
             highlightthickness=0,
             font=("Consolas", 9),
@@ -612,75 +822,137 @@ class StarPanelBridgePlugin:
         feedback_actions = tk.Frame(whisper_card, bg=THEME["bg_card"])
         feedback_actions.pack(fill="x")
 
-        active_intent_ids: list[str] = []
-        whisper_domains: list[str] = []
+        approval_card = tk.Frame(
+            root_frame,
+            bg=THEME["bg_card"],
+            highlightbackground=THEME["border"],
+            highlightthickness=1,
+            padx=8,
+            pady=6,
+        )
+        approval_card.pack(fill="both", expand=True)
+        approval_title_var = tk.StringVar(master=root_frame, value="L1 待审批 (0)")
+        tk.Label(
+            approval_card,
+            textvariable=approval_title_var,
+            fg=THEME["accent_azur"],
+            bg=THEME["bg_card"],
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        proposal_listbox = tk.Listbox(
+            approval_card,
+            height=3,
+            bg=THEME["bg_panel"],
+            fg=THEME["fg_primary"],
+            selectbackground=THEME["accent_azur"],
+            selectforeground=THEME["bg_root"],
+            exportselection=False,
+            borderwidth=0,
+            highlightthickness=0,
+            font=("Consolas", 9),
+        )
+        proposal_listbox.pack(fill="both", expand=True, pady=(4, 6))
+        approval_actions = tk.Frame(approval_card, bg=THEME["bg_card"])
+        approval_actions.pack(fill="x")
 
-        def _selected_intent_id() -> str | None:
-            sel = intent_listbox.curselection()
-            if not sel:
-                return None
-            idx = int(sel[0])
-            if 0 <= idx < len(active_intent_ids):
-                return active_intent_ids[idx]
-            return None
+        list_rows: dict[tk.Listbox, list[dict[str, Any]]] = {
+            intent_listbox: [],
+            whisper_listbox: [],
+            proposal_listbox: [],
+        }
 
-        def _selected_feedback_domain() -> str:
-            sel = whisper_listbox.curselection()
-            if sel:
-                idx = int(sel[0])
-                if 0 <= idx < len(whisper_domains):
-                    return whisper_domains[idx]
-            return "proj"
+        def _selected_row(listbox: tk.Listbox) -> dict[str, Any] | None:
+            selection = listbox.curselection()
+            return list_rows[listbox][selection[0]] if selection else None
+
+        def _replace_rows(
+            listbox: tk.Listbox,
+            rows: list[dict[str, Any]],
+            id_key: str,
+            render: Callable[[dict[str, Any]], str],
+        ) -> None:
+            selected_row = _selected_row(listbox)
+            selected_id = selected_row[id_key] if selected_row is not None else None
+            listbox.delete(0, tk.END)
+            list_rows[listbox] = rows
+            for index, row in enumerate(rows):
+                listbox.insert(tk.END, render(row))
+                if row[id_key] == selected_id:
+                    listbox.selection_set(index)
+                    listbox.selection_anchor(index)
+                    listbox.activate(index)
+                    listbox.see(index)
+
+        def _render_radar(reading: Mapping[str, Any]) -> None:
+            remaining = reading.get("remaining_ttl_sec", reading.get("remaining_sec", 0.0))
+            ttl = reading.get("cache_safe_ttl_sec", 250.0)
+            try:
+                countdown = f"{float(remaining):.0f}s/{float(ttl):.0f}s"
+            except (TypeError, ValueError):
+                countdown = "—"
+            radar_var.set(
+                f"雷达: {reading.get('phase', 'idle')}/{reading.get('thermal_state', 'COLD')} "
+                f"({countdown})"
+            )
 
         def _refresh() -> None:
             if not root_frame.winfo_exists():
                 raise RuntimeError("rasen tab widget destroyed")
-            snap = self.collect_deck_snapshot()
-            summary_var.set(self.build_header_badge(now_iso=snap["now_iso"]))
+            if getattr(self, "_in_radar_tick", False):
+                _render_radar(self._last_radar_state)
+                return
 
-            radar_last = snap["radar"].get("last_state", {})
-            phase = str(radar_last.get("phase", "idle"))
+            snap = self.collect_deck_snapshot()
+            summary_var.set(self._format_header_badge(snap))
+            _render_radar(snap["radar"])
+
             econ = snap.get("economics", {})
             cv = snap.get("cold_vault", {})
-            th = snap.get("thermal", {})
-            radar_var.set(
-                f"雷达: {phase}/{th.get('thermal_state', 'COLD')} "
-                f"({float(th.get('remaining_ttl_sec', 0.0)):.0f}s/{float(th.get('cache_safe_ttl_sec', 250.0)):.0f}s) | "
+            metrics_var.set(
                 f"净收益: {econ.get('net_roi_usd', '0.0000000')} USD | "
                 f"冷库: {cv.get('epoch_count', 0)}纪元/{cv.get('sealed_intentions', 0)}意图 | "
                 f"记忆桥: {'已连接' if snap['card_bridge_connected'] else '独立模式'}"
             )
 
             active_items = snap["intentions"]["active_items"]
-            active_intent_ids.clear()
-            intent_listbox.delete(0, tk.END)
             intent_title_var.set(
                 f"活跃音筒意图 ({len(active_items)} / 总计 {snap['intentions']['total']})"
             )
-            for row in active_items:
-                active_intent_ids.append(row["intent_id"])
-                intent_listbox.insert(
-                    tk.END,
+            _replace_rows(
+                intent_listbox,
+                active_items,
+                "intent_id",
+                lambda row: (
                     f"[{row['status']}] {row['intent_id']} · ({row['domain']}) "
-                    f"{row['title']} [S={row['salience']:.2f}]",
-                )
+                    f"{row['title']} [S={row['salience']:.2f}]"
+                ),
+            )
 
             whisper_items = snap["whispers"]["items"]
-            whisper_domains.clear()
-            whisper_listbox.delete(0, tk.END)
             whisper_title_var.set(f"耳语蓄水池 ({len(whisper_items)})")
-            for item in whisper_items:
-                whisper_domains.append(item["domain"])
-                whisper_listbox.insert(
-                    tk.END,
-                    f"({item['domain']}) {item['summary']} [S={item['salience']:.2f}]",
-                )
+            _replace_rows(
+                whisper_listbox,
+                whisper_items,
+                "thought_id",
+                lambda row: f"({row['domain']}) {row['summary']} [S={row['salience']:.2f}]",
+            )
+
+            approval_items = snap["approvals"]["items"]
+            approval_title_var.set(f"L1 待审批 ({len(approval_items)})")
+            _replace_rows(
+                proposal_listbox,
+                approval_items,
+                "proposal_id",
+                lambda row: f"{row['proposal_id']} · {row['summary'] or row['command']}",
+            )
 
         def _resolve_selected(target_status: str = "enacted") -> dict[str, Any] | None:
-            intent_id = _selected_intent_id()
-            if not intent_id:
+            selected = _selected_row(intent_listbox)
+            if selected is None:
                 status_var.set("请先选择一条活跃音筒意图")
                 return None
+            intent_id = selected["intent_id"]
             try:
                 res = self.resolve_intention(intent_id, status=target_status)
                 status_var.set(f"已将 {intent_id} 核销为 {res.get('status', target_status)}")
@@ -690,16 +962,102 @@ class StarPanelBridgePlugin:
                 return None
 
         def _feedback_selected(feedback: str) -> dict[str, Any] | None:
-            domain = _selected_feedback_domain()
+            selected = _selected_row(whisper_listbox)
+            if selected is None:
+                status_var.set("请先选择一条耳语")
+                return None
             try:
-                res = self.record_feedback(domain, feedback)
+                res = self.act_on_whisper(selected["thought_id"], feedback)
+                if res is None:
+                    status_var.set("所选耳语已处理")
+                    _refresh()
+                    return None
                 status_var.set(
-                    f"域 {domain} 反馈 {res.get('feedback')} -> 新阈值 {res.get('threshold')}"
+                    f"域 {selected['domain']} 反馈 {res['feedback']} → 新阈值 {res['threshold']}"
                 )
                 return res
             except Exception as exc:  # noqa: BLE001
                 status_var.set(f"反馈记录失败: {exc}")
                 return None
+
+        def _ingest(pin_direct: bool) -> None:
+            try:
+                self.quick_ingest(ingest_entry.get(), pin_direct=pin_direct)
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"录入失败: {exc}")
+                return
+            ingest_entry.delete(0, tk.END)
+            status_var.set("已钉入意图" if pin_direct else "已完成拾火处理")
+
+        def _manual_tick() -> None:
+            try:
+                self.run_manual_tick()
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"Tick 执行失败: {exc}")
+                return
+            status_var.set("Tick 已完成")
+
+        def _decide_selected(approve: bool) -> None:
+            selected = _selected_row(proposal_listbox)
+            if selected is None:
+                status_var.set("请先选择一条 L1 审批")
+                return
+            proposal_id = selected["proposal_id"]
+            try:
+                result = self.decide_proposal(proposal_id, approve=approve)
+                status_var.set(f"审批 {proposal_id} → {result['status']}")
+            except Exception as exc:  # noqa: BLE001
+                status_var.set(f"审批失败: {exc}")
+
+        def _show_details(listbox: tk.Listbox, kind: str) -> tk.Text | None:
+            selected = _selected_row(listbox)
+            if selected is None:
+                status_var.set("请先选择要查看的条目")
+                return None
+            titles = {"intentions": "意图详情", "whispers": "耳语详情", "approvals": "L1 审批详情"}
+            dialog = tk.Toplevel(root_frame, bg=THEME["bg_root"], padx=10, pady=8)
+            dialog.title(titles[kind])
+            scrollbar = tk.Scrollbar(dialog)
+            scrollbar.pack(side="right", fill="y")
+            detail = tk.Text(
+                dialog,
+                width=66,
+                height=16,
+                wrap="word",
+                bg=THEME["bg_panel"],
+                fg=THEME["fg_primary"],
+                relief="flat",
+                padx=8,
+                pady=6,
+                yscrollcommand=scrollbar.set,
+            )
+            scrollbar.configure(command=detail.yview)
+            detail.pack(side="left", fill="both", expand=True)
+            detail.insert("1.0", json.dumps(selected, ensure_ascii=False, indent=2))
+            detail.configure(state="disabled")
+            return detail
+
+        def _action_button(
+            bar: tk.Frame, label: str, command: Callable[[], Any], *, side: str = "left",
+        ) -> None:
+            tk.Button(
+                bar,
+                text=label,
+                command=command,
+                bg=THEME["bg_panel"],
+                fg=THEME["accent_azur"],
+                relief="flat",
+                padx=8,
+                pady=2,
+            ).pack(side=side, padx=4)
+
+        _action_button(ingest_bar, "拾火", lambda: _ingest(False))
+        _action_button(ingest_bar, "钉入", lambda: _ingest(True))
+        _action_button(approval_actions, "批准", lambda: _decide_selected(True))
+        _action_button(approval_actions, "拒绝", lambda: _decide_selected(False))
+        _action_button(approval_actions, "详情", lambda: _show_details(proposal_listbox, "approvals"))
+        _action_button(intent_actions, "详情", lambda: _show_details(intent_listbox, "intentions"), side="right")
+        _action_button(feedback_actions, "详情", lambda: _show_details(whisper_listbox, "whispers"), side="right")
 
         tk.Button(
             intent_actions,
@@ -767,6 +1125,8 @@ class StarPanelBridgePlugin:
             pady=2,
         ).pack(side="right")
 
+        _action_button(header, "Tick", _manual_tick, side="right")
+
         tk.Label(
             root_frame,
             textvariable=status_var,
@@ -785,6 +1145,8 @@ class StarPanelBridgePlugin:
         root_frame._rasen_intent_listbox = intent_listbox  # type: ignore[attr-defined]
         root_frame._rasen_whisper_listbox = whisper_listbox  # type: ignore[attr-defined]
         root_frame._rasen_status_var = status_var  # type: ignore[attr-defined]
+        root_frame._rasen_radar_var = radar_var  # type: ignore[attr-defined]
+        root_frame._rasen_show_details = _show_details  # type: ignore[attr-defined]
         return root_frame
 
     build_tab = _build_tk_tab

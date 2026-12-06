@@ -46,6 +46,7 @@ from rasen_fuukin.fuzetsu.sandbox import FuzetsuSandbox, ProbeFn
 from rasen_fuukin.gate.policy import (
     DEFAULT_MAX_DAILY_BUDGET,
     DEFAULT_THRESHOLD,
+    FEEDBACK_KINDS,
     CardBridgeProtocol,
     VoICalibrationGate,
 )
@@ -1925,6 +1926,69 @@ class RasenEngine:
             quiet=quiet,
         )
 
+    def _finish_surfaced_intention(self, intent_id: str, now_iso: str) -> TypedIntention | None:
+        """Settle a staged parent inside the transaction that consumed its last whisper."""
+        parent = self.cylinder.get(intent_id)
+        if parent is None or parent.status != "staged":
+            return None
+        if parent.pin.predicate.get("repeatable"):
+            rearmed = self.cylinder.transition(
+                intent_id,
+                "watching",
+                "repeatable_whisper_consumed",
+                now_iso,
+                detail={"trigger": "whisper_surfaced"},
+            )
+            self.seals.seal(rearmed, now_iso=now_iso)
+            self.audit_ledger.append(
+                "repeatable_rearmed",
+                intent_id,
+                {"domain": rearmed.domain, "reason": "repeatable_whisper_consumed"},
+                now_iso=now_iso,
+            )
+            return None
+
+        enacted = self.cylinder.mark_enacted(intent_id, "whisper_surfaced", now_iso)
+        self.seals.seal(enacted, now_iso=now_iso)
+        self.audit_ledger.append(
+            "resolve_intention",
+            intent_id,
+            {"status": "enacted", "reason": "whisper_surfaced"},
+            now_iso=now_iso,
+        )
+        return enacted
+
+    def act_on_whisper(self, thought_id: str, feedback: str) -> dict[str, Any] | None:
+        """Record feedback for one pending whisper and settle accepted staged parents."""
+        if feedback not in FEEDBACK_KINDS:
+            raise ValueError(f"Invalid feedback {feedback!r}; expected one of: {FEEDBACK_KINDS}")
+        ts = _utc_now_iso()
+        enacted = None
+        with self.db_hub.transaction():
+            if feedback == "ignored":
+                thought = self.reservoir.get(thought_id)
+                if thought is None or thought.status != "pending":
+                    return None
+            else:
+                status = "surfaced" if feedback == "accepted" else "dismissed"
+                thought = self.reservoir.resolve_thought(thought_id, status=status, now_iso=ts)
+                if thought is None:
+                    return None
+
+            # Persist feedback before writing the audit anchor. Emit the hook after commit.
+            payload = self._store_feedback(thought.domain, feedback, ts)
+            if feedback == "accepted" and not any(
+                item.intent_id == thought.intent_id
+                for item in self.reservoir.list_thoughts(status="pending")
+            ):
+                enacted = self._finish_surfaced_intention(thought.intent_id, ts)
+
+        if enacted is not None:
+            self._notify_card_bridge_resolved(enacted, now_iso=ts)
+            self.kernel.hooks.emit("rasen.intention.resolved", enacted)
+        self.kernel.hooks.emit("rasen.gate.feedback", payload)
+        return {**payload, "thought": thought.to_dict()}
+
     def whisper_for_context(
         self,
         context_text: str,
@@ -1936,8 +2000,9 @@ class RasenEngine:
         now_iso: str | None = None,
     ) -> list[dict[str, Any]]:
         """Surface pending whisper thoughts relevant to the current conversation context."""
-        resolved_notifications: list[tuple[TypedIntention, str]] = []
+        resolved_notifications: list[TypedIntention] = []
         if consume:
+            ts = _utc_now_iso() if now_iso is None else now_iso
             with self.db_hub.transaction():
                 hits = self.reservoir.surface_for_context(
                     context_text,
@@ -1947,7 +2012,6 @@ class RasenEngine:
                     consume=True,
                 )
                 if hits:
-                    ts = _utc_now_iso() if now_iso is None else now_iso
                     consumed_intent_ids = list(
                         dict.fromkeys(thought.intent_id for thought, _ in hits)
                     )
@@ -1957,42 +2021,10 @@ class RasenEngine:
                     for iid in consumed_intent_ids:
                         if iid in remaining_pending_ids:
                             continue
-                        parent = self.cylinder.get(iid)
-                        if parent is None or parent.status != "staged":
-                            continue
-                        if bool(parent.pin.predicate.get("repeatable")):
-                            rearmed = self.cylinder.transition(
-                                iid,
-                                "watching",
-                                "repeatable_whisper_consumed",
-                                ts,
-                                detail={"trigger": "whisper_surfaced"},
-                            )
-                            self.seals.seal(rearmed, now_iso=ts)
-                            self.audit_ledger.append(
-                                "repeatable_rearmed",
-                                iid,
-                                {
-                                    "domain": rearmed.domain,
-                                    "reason": "repeatable_whisper_consumed",
-                                },
-                                now_iso=ts,
-                            )
-                        else:
-                            enacted = self.cylinder.mark_enacted(
-                                iid,
-                                "whisper_surfaced",
-                                ts,
-                            )
-                            self.seals.seal(enacted, now_iso=ts)
-                            self.audit_ledger.append(
-                                "resolve_intention",
-                                iid,
-                                {"status": "enacted", "reason": "whisper_surfaced"},
-                                now_iso=ts,
-                            )
-                            resolved_notifications.append((enacted, ts))
-            for enacted, ts in resolved_notifications:
+                        enacted = self._finish_surfaced_intention(iid, ts)
+                        if enacted is not None:
+                            resolved_notifications.append(enacted)
+            for enacted in resolved_notifications:
                 self._notify_card_bridge_resolved(enacted, now_iso=ts)
                 self.kernel.hooks.emit("rasen.intention.resolved", enacted)
         else:
@@ -2045,15 +2077,18 @@ class RasenEngine:
     ) -> dict[str, Any]:
         """Record user acceptance/ignore/dismiss feedback and calibrate domain threshold."""
         ts = _utc_now_iso() if now_iso is None else now_iso
-        threshold = self.gate.record_feedback(domain, feedback, now_iso=ts)
-        payload = {
+        payload = self._store_feedback(domain, feedback, ts)
+        self.kernel.hooks.emit("rasen.gate.feedback", payload)
+        return payload
+
+    def _store_feedback(self, domain: str, feedback: str, now_iso: str) -> dict[str, Any]:
+        threshold = self.gate.record_feedback(domain, feedback, now_iso=now_iso)
+        return {
             "domain": domain,
             "feedback": feedback,
             "threshold": threshold,
-            "updated_at": ts,
+            "updated_at": now_iso,
         }
-        self.kernel.hooks.emit("rasen.gate.feedback", payload)
-        return payload
 
     def probe_transcript(
         self,
@@ -2244,7 +2279,9 @@ class RasenEngine:
             "cursor_path": str(cursor_path),
         }
 
-    def status(self, *, now_iso: str | None = None) -> dict[str, Any]:
+    def status(
+        self, *, now_iso: str | None = None, include_integrity: bool = True,
+    ) -> dict[str, Any]:
         """Return a structured pulse snapshot of the rasen-fuukin engine."""
         ts = _utc_now_iso() if now_iso is None else now_iso
         intentions = self.cylinder.list_intentions()
@@ -2273,8 +2310,7 @@ class RasenEngine:
             "builtin_probes_attached": self.builtin_probes_attached,
             "picker_auto_wired": self._picker_auto_wired,
             "compiler_l0_sha256": PICKER_L0_SHA256,
-            "audit": self.verify_audit(),
-            "seals": self.verify_seals(),
+            **({"audit": self.verify_audit(), "seals": self.verify_seals()} if include_integrity else {}),
             "pending_approvals": len(self.action_gate.list_proposals(status="pending")),
             "tray_attached": self.tray_controller is not None,
             "economics": self.roi.summary(),

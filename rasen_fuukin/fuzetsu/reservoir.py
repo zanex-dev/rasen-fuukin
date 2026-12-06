@@ -317,6 +317,30 @@ class ThoughtReservoir:
             ).fetchone()
         return None if row is None else self._row_to_thought(row)
 
+    def resolve_thought(
+        self,
+        thought_id: str,
+        *,
+        status: str = "surfaced",
+        now_iso: str | None = None,
+    ) -> WhisperThought | None:
+        """Resolve one pending thought and return its updated row."""
+        if status not in ("surfaced", "dismissed"):
+            raise ValueError("status must be 'surfaced' or 'dismissed'")
+        ts = _utc_now_iso() if now_iso is None else now_iso
+        with self._connection(write=True) as conn:
+            row = conn.execute(
+                """
+                UPDATE whisper_thoughts
+                SET status = ?, surfaced_at = ?
+                WHERE thought_id = ? AND status = 'pending'
+                RETURNING thought_id, intent_id, domain, summary, staged_payload_json,
+                          tags_json, salience, status, created_at
+                """,
+                (status, ts, thought_id),
+            ).fetchone()
+            return None if row is None else self._row_to_thought(row)
+
     def list_thoughts(
         self,
         *,

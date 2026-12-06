@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import ast
+import argparse
+from dataclasses import dataclass, replace
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from typing import Any, Callable
 import unittest
+from unittest.mock import Mock, patch
 
 from rasen_fuukin.bridges import star_panel
 from rasen_fuukin.bridges.star_panel import (
@@ -20,6 +25,8 @@ from rasen_fuukin.bridges.star_panel import (
     create_plugin,
 )
 from rasen_fuukin.core.contracts import TriggerPin, TypedIntention, WhisperThought
+from rasen_fuukin.core.kernel import HookBus, RasenKernel
+from rasen_fuukin.daemon.runner import SingleInstanceLock
 from rasen_fuukin.engine import RasenEngine
 
 BRIDGE_FILE = Path(star_panel.__file__).resolve()
@@ -315,6 +322,176 @@ class TestStarPanelBridge(unittest.TestCase):
         self.assertEqual(snap_end["intentions"]["active_count"], 0)
         self.assertEqual(snap_end["intentions"]["by_status"]["enacted"], 1)
 
+    def test_radar_dataclass_and_host_markers_use_no_snapshot(self) -> None:
+        @dataclass(slots=True)
+        class CacheRadarState:
+            phase: str
+            remaining_sec: float
+
+        host = _FullMockUiHost()
+        self.plugin.register_ui(host)
+        observed_flags = []
+        self.plugin.add_refresh_listener(lambda: observed_flags.append(self.plugin._in_radar_tick))
+        state = CacheRadarState("cooldown", 42.5)
+        with patch.object(self.plugin, "collect_deck_snapshot", side_effect=AssertionError):
+            reading = host.radar_state_callbacks[0](state)
+            markers = host.radar_marker_callbacks[0](state, 300)
+        self.assertEqual(reading["last_state"], {
+            "phase": "cooldown", "remaining_sec": 42.5, "remaining_ttl_sec": 42.5,
+        })
+        self.assertEqual(observed_flags, [True])
+        self.assertFalse(self.plugin._in_radar_tick)
+        self.assertEqual(len(markers), 1)
+        self.assertEqual(markers[0]["tag"], "rasen_cooldown")
+        self.assertAlmostEqual(markers[0]["fraction"], 190.0 / 300)
+
+        serializable = Mock()
+        serializable.to_dict.return_value = {"phase": "warm", "remaining_sec": 0}
+        reading = self.plugin._on_radar_state_changed(serializable)
+        self.assertEqual(reading["last_state"]["remaining_ttl_sec"], 0)
+
+    def test_resolve_thought_updates_only_pending_row(self) -> None:
+        _, thought = self._seed_intention_and_whisper()
+        ts = "2026-11-28T03:00:00+00:00"
+        with self.assertRaises(ValueError):
+            self.engine.reservoir.resolve_thought(thought.thought_id, status="pending")
+        self.assertIsNone(self.engine.reservoir.resolve_thought("missing"))
+        resolved = self.engine.reservoir.resolve_thought(thought.thought_id, now_iso=ts)
+        self.assertEqual(resolved, replace(thought, status="surfaced"))
+        self.assertIsNone(self.engine.reservoir.resolve_thought(thought.thought_id, status="dismissed"))
+        with self.engine.db_hub.locked() as conn:
+            row = conn.execute(
+                "SELECT status, surfaced_at FROM whisper_thoughts WHERE thought_id = ?",
+                (thought.thought_id,),
+            ).fetchone()
+        self.assertEqual(tuple(row), ("surfaced", ts))
+
+    def test_accept_waits_for_last_pending_whisper_and_enacts_parent(self) -> None:
+        intent, thought = self._seed_intention_and_whisper()
+        self.engine.commit_intention(replace(intent, status="staged"))
+        second = self.engine.reservoir.deposit(replace(thought, thought_id="wt_second"))
+        self.plugin.act_on_whisper(thought.thought_id, "accept")
+        self.assertEqual(self.engine.reservoir.get(thought.thought_id).status, "surfaced")
+        self.assertEqual(self.engine.cylinder.get(intent.intent_id).status, "staged")
+        self.assertEqual(self.engine.reservoir.get(second.thought_id).status, "pending")
+
+        with patch.object(self.engine, "_notify_card_bridge_resolved") as notify:
+            result = self.plugin.act_on_whisper(second.thought_id, "accepted")
+            notify.assert_called_once()
+        self.assertEqual(result["feedback"], "accepted")
+        self.assertEqual(self.engine.cylinder.get(intent.intent_id).evidence_note, "whisper_surfaced")
+        self.assertEqual(self.engine.cylinder.get(intent.intent_id).status, "enacted")
+        self.assertTrue(self.engine.verify_seals()["ok"])
+        self.assertTrue(self.engine.verify_audit()["ok"])
+        with patch.object(self.engine.gate, "record_feedback", side_effect=AssertionError):
+            self.assertIsNone(self.plugin.act_on_whisper(second.thought_id, "accepted"))
+
+    def test_whisper_dismiss_ignore_and_repeatable_rearm(self) -> None:
+        intent, thought = self._seed_intention_and_whisper()
+        self.engine.commit_intention(replace(
+            intent, status="staged",
+            pin=replace(intent.pin, predicate={"repeatable": True}),
+        ))
+        second = self.engine.reservoir.deposit(replace(thought, thought_id="wt_second"))
+        self.plugin.act_on_whisper(thought.thought_id, "ignored")
+        self.assertEqual(self.engine.reservoir.get(thought.thought_id).status, "pending")
+        self.plugin.act_on_whisper(thought.thought_id, "dismissed")
+        self.assertEqual(self.engine.reservoir.get(thought.thought_id).status, "dismissed")
+        self.assertEqual(self.engine.cylinder.get(intent.intent_id).status, "staged")
+        self.plugin.act_on_whisper(second.thought_id, "accepted")
+        self.assertEqual(self.engine.cylinder.get(intent.intent_id).status, "watching")
+        self.assertTrue(self.engine.verify_seals()["ok"])
+        self.assertTrue(self.engine.verify_audit()["ok"])
+
+    def test_failed_feedback_rolls_back_whisper_and_parent(self) -> None:
+        intent, thought = self._seed_intention_and_whisper()
+        self.engine.commit_intention(replace(intent, status="staged"))
+        with patch.object(self.engine.gate, "record_feedback", side_effect=RuntimeError("test failure")):
+            with self.assertRaisesRegex(RuntimeError, "test failure"):
+                self.plugin.act_on_whisper(thought.thought_id, "accepted")
+        self.assertEqual(self.engine.reservoir.get(thought.thought_id).status, "pending")
+        self.assertEqual(self.engine.cylinder.get(intent.intent_id).status, "staged")
+        self.assertTrue(self.engine.verify_audit()["ok"])
+
+    def test_quick_ingest_tick_and_l1_decisions(self) -> None:
+        with patch.object(self.engine, "ingest_turn", wraps=self.engine.ingest_turn) as ingest:
+            self.plugin.quick_ingest("请记得明天核对备份", domain="life")
+        self.assertEqual(ingest.call_args.kwargs["domain"], "life")
+        with self.assertRaises(ValueError):
+            self.plugin.quick_ingest("   ", pin_direct=True)
+        pinned = self.plugin.quick_ingest("核对备份", domain="infra", pin_direct=True)["intention"]
+        self.assertEqual(pinned["domain"], "infra")
+        with patch.object(self.engine, "idle_tick", wraps=self.engine.idle_tick) as tick:
+            self.assertIn("due_count", self.plugin.run_manual_tick())
+        tick.assert_called_once()
+
+        first = self.engine.propose_action(pinned["intent_id"], "mkdir example")
+        second = self.engine.propose_action(pinned["intent_id"], "mkdir another_example")
+        snap = self.plugin.collect_deck_snapshot()
+        self.assertEqual({row["proposal_id"] for row in snap["approvals"]["items"]}, {
+            first["proposal_id"], second["proposal_id"],
+        })
+        self.assertEqual(self.plugin.decide_proposal(first["proposal_id"], approve=True)["status"], "approved")
+        self.assertEqual(self.plugin.decide_proposal(second["proposal_id"], approve=False)["status"], "rejected")
+        self.assertEqual(self.plugin.collect_deck_snapshot()["approvals"]["pending_count"], 0)
+
+    def test_read_only_daemon_probe_and_cached_integrity(self) -> None:
+        lock_path = self.home / "rasen_daemon.lock"
+        self.assertFalse(self.plugin.collect_deck_snapshot()["daemon"]["running"])
+        lock = SingleInstanceLock(lock_path)
+        lock.acquire()
+        try:
+            daemon = self.plugin.collect_deck_snapshot()["daemon"]
+            self.assertTrue(daemon["running"])
+            self.assertEqual(daemon["pid"], os.getpid())
+            self.assertTrue(daemon["started_at"])
+        finally:
+            lock.release()
+        lock_path.write_text("invalid pid metadata", encoding="utf-8")
+        self.assertFalse(self.plugin.collect_deck_snapshot()["daemon"]["running"])
+        self.assertEqual(lock_path.read_text(encoding="utf-8"), "invalid pid metadata")
+        checked = self.plugin.verify_security()
+        self.assertTrue(checked["audit"]["ok"])
+        self.assertTrue(checked["seals"]["ok"])
+        with patch.object(self.engine, "verify_audit", side_effect=AssertionError), patch.object(
+            self.engine, "verify_seals", side_effect=AssertionError,
+        ):
+            self.assertEqual(self.plugin.collect_deck_snapshot()["audit"], checked["audit"])
+
+    def test_host_cli_hooks_and_clean_room(self) -> None:
+        intent, _ = self._seed_intention_and_whisper()
+        bus = HookBus()
+        self.plugin.register_hooks(bus)
+        result = bus.emit("render_status_lines")
+        self.assertTrue(result.ok)
+        self.assertTrue(any("螺旋风琴" in line for line in result.results[0]))
+
+        host_bus = Mock(spec=["on"])
+        self.plugin.register_hooks(host_bus)
+        self.assertEqual(host_bus.on.call_args.args[0], "render_status_lines")
+
+        host_cli = argparse.ArgumentParser()
+        self.plugin.register_cli(host_cli.add_subparsers(required=True))
+        ns = host_cli.parse_args(["rasen", "resolve", intent.intent_id])
+        with patch("builtins.print") as output:
+            self.assertEqual(ns.func(ns), 0)
+        self.assertEqual(json.loads(output.call_args.args[0])["status"], "enacted")
+
+        kernel = RasenKernel()
+        self.plugin.register_cli(kernel)
+        self.assertIn("budget", kernel.get_cli_command("rasen").handler(["status"]))
+        proposal = self.engine.propose_action(intent.intent_id, "mkdir example")
+        decision = self.plugin.handle_cli(["reject", proposal["proposal_id"]])
+        self.assertEqual(decision["status"], "rejected")
+        with self.assertRaises(ValueError):
+            self.plugin.handle_cli(["approve"])
+
+        forbidden = ("acerola" + "_orion", "orion" + "_private", "shinobu" + "_private", "App" + "Data")
+        for source in (BRIDGE_FILE, Path(__file__)):
+            contents = source.read_text(encoding="utf-8").casefold()
+            for name in forbidden:
+                self.assertNotIn(name.casefold(), contents)
+
     def test_one_click_resolve_whitespace_evidence_falls_back_to_reason(self) -> None:
         self._seed_intention_and_whisper()
         refresh_count = 0
@@ -354,6 +531,7 @@ class TestStarPanelBridge(unittest.TestCase):
             "from pathlib import Path\n"
             "import tempfile\n"
             "import tkinter as tk\n"
+            "from unittest.mock import patch\n"
             "try:\n"
             "    root = tk.Tk()\n"
             "    root.withdraw()\n"
@@ -370,9 +548,32 @@ class TestStarPanelBridge(unittest.TestCase):
             "    try:\n"
             "        host = _Host()\n"
             "        plugin.register_ui(host)\n"
+            "        from rasen_fuukin.core.contracts import WhisperThought\n"
+            "        pinned = plugin.quick_ingest('Check the local backup', pin_direct=True)['intention']\n"
+            "        iid = pinned['intent_id']\n"
+            "        for tid in ('whisper_a', 'whisper_b'):\n"
+            "            plugin.engine.reservoir.deposit(WhisperThought(\n"
+            "                tid, iid, 'proj', tid, {}, (), 0.5))\n"
             "        frame = host.tabs[0]['build_tab'](root)\n"
             "        root.update_idletasks()\n"
             "        assert frame.winfo_manager() == 'pack', f'expected pack, got {frame.winfo_manager()!r}'\n"
+            "        intents = frame._rasen_intent_listbox\n"
+            "        whispers = frame._rasen_whisper_listbox\n"
+            "        intents.selection_set(0)\n"
+            "        whispers.selection_set(1)\n"
+            "        with patch.object(plugin, 'collect_deck_snapshot', side_effect=AssertionError):\n"
+            "            for remaining in (42, 41, 40):\n"
+            "                plugin._on_radar_state_changed({'phase': 'cooldown', 'remaining_sec': remaining})\n"
+            "        assert '40s' in frame._rasen_radar_var.get()\n"
+            "        assert intents.curselection() == (0,) and whispers.curselection() == (1,)\n"
+            "        frame._rasen_refresh()\n"
+            "        assert intents.curselection() == (0,) and whispers.curselection() == (1,)\n"
+            "        assert frame._rasen_feedback_selected('dismissed')['feedback'] == 'dismissed'\n"
+            "        assert plugin.engine.reservoir.get('whisper_b').status == 'dismissed'\n"
+            "        assert frame._rasen_feedback_selected('accepted') is None\n"
+            "        assert plugin.engine.reservoir.get('whisper_a').status == 'pending'\n"
+            "        details = frame._rasen_show_details(intents, 'intentions')\n"
+            "        assert details.cget('state') == 'disabled' and iid in details.get('1.0', tk.END)\n"
             "    finally:\n"
             "        plugin.close()\n"
             "        try:\n"
