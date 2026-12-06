@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 
+DEFAULT_MAX_RESPONSE_BYTES: int = 4 * 1024 * 1024
 _FENCE_RE = re.compile(
     r"```(?:json)?\s*(\{.*?\})\s*```",
     re.IGNORECASE | re.DOTALL,
@@ -103,6 +104,7 @@ class HttpOpenAICompatRunner:
         temperature: float = 0.0,
         extra_headers: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         if not isinstance(endpoint_url, str) or not endpoint_url.strip():
             raise ValueError("endpoint_url must be a non-empty string")
@@ -125,7 +127,12 @@ class HttpOpenAICompatRunner:
             raise ValueError("temperature must be >= 0")
         if opener is not None and not callable(opener):
             raise TypeError("opener must be callable when provided")
+        if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int):
+            raise TypeError("max_response_bytes must be a positive integer")
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be > 0")
 
+        self.max_response_bytes = max_response_bytes
         self.endpoint_url = cleaned_url
         self._api_key = api_key
         self.model = model.strip()
@@ -177,7 +184,9 @@ class HttpOpenAICompatRunner:
                 status = getattr(response, "status", 200)
                 if isinstance(status, int) and status >= 400:
                     raise CompilerRunnerError(f"HTTP error status {status}")
-                raw_bytes = response.read()
+                raw_bytes = response.read(self.max_response_bytes + 1)
+                if len(raw_bytes) > self.max_response_bytes:
+                    raise CompilerRunnerError(f"HTTP response exceeded {self.max_response_bytes} byte limit")
         except CompilerRunnerError:
             raise
         except urllib.error.HTTPError as exc:

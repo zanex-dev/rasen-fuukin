@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 import secrets
+import select
 import socket
 import sys
 import threading
+import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Mapping
@@ -30,6 +33,8 @@ ADMIN_TOKEN_HEADER: str = "X-Rasen-Admin-Token"
 REQUEST_ID_HEADER: str = "X-Rasen-Request-Id"
 DEFAULT_REPLAY_CACHE_SIZE: int = 4096
 MAX_REQUEST_BODY_BYTES: int = 65536
+DEFAULT_REQUEST_TIMEOUT_SEC: float = 10.0
+DEFAULT_MAX_CONCURRENT_REQUESTS: int = 32
 
 ALLOWED_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
@@ -242,6 +247,10 @@ class _RasenRequestHandler(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+        self.request.settimeout(self.server.request_timeout)
+        super().setup()
+
     def end_headers(self) -> None:
         has_nosniff = False
         has_cache_control = False
@@ -319,7 +328,11 @@ class _RasenRequestHandler(BaseHTTPRequestHandler):
                 return {}, 200, "ok"
             return None, 400, "empty json body"
 
-        raw_body = self.rfile.read(length)
+        try:
+            raw_body = self.rfile.read(length)
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
+            return None, 408, "request body timed out"
         if len(raw_body) < length:
             self.close_connection = True
             return None, 400, "incomplete request body"
@@ -525,7 +538,19 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         dispatch_fn: DispatchFn | None,
         approval_gate: ActionProposalGate | None,
         quiet: bool,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
     ) -> None:
+        if isinstance(request_timeout, bool) or not isinstance(request_timeout, (int, float)):
+            raise TypeError("request_timeout must be a positive finite number")
+        if not math.isfinite(request_timeout) or request_timeout <= 0:
+            raise ValueError("request_timeout must be > 0 and finite")
+        if isinstance(max_concurrent_requests, bool) or not isinstance(max_concurrent_requests, int):
+            raise TypeError("max_concurrent_requests must be a positive integer")
+        if max_concurrent_requests <= 0:
+            raise ValueError("max_concurrent_requests must be > 0")
+        self.request_timeout = float(request_timeout)
+        self._request_slots = threading.BoundedSemaphore(max_concurrent_requests)
         host = server_address[0]
         if host not in ALLOWED_BIND_HOSTS:
             raise ValueError(
@@ -540,6 +565,40 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         self.quiet: bool = quiet
         self.exclusive_addr_enabled: bool = False
         super().__init__(server_address, _RasenRequestHandler, bind_and_activate=True)
+
+    def process_request(self, request: socket.socket, client_address: Any) -> None:
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                budget = min(self.request_timeout, 0.2)
+                deadline = time.monotonic() + budget
+                request.settimeout(budget)
+                body = b'{"ok":false,"error":"busy"}'
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                    b"Connection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+                )
+                request.shutdown(socket.SHUT_WR)
+                # Bound Win32 cleanup to the same deadline; recv is nonblocking.
+                if select.select([request], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                    request.setblocking(False)
+                    request.recv(MAX_REQUEST_BODY_BYTES)
+            except OSError:
+                return
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request: socket.socket, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
     def server_bind(self) -> None:
         host = self.server_address[0]
@@ -573,6 +632,8 @@ class RasenLoopbackServer:
         replay_guard: ReplayGuard | None = None,
         require_admin_token: bool = True,
         quiet: bool = True,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
     ) -> None:
         if not isinstance(host, str) or host not in ALLOWED_BIND_HOSTS:
             raise ValueError(
@@ -605,6 +666,8 @@ class RasenLoopbackServer:
             dispatch_fn=dispatch_fn,
             approval_gate=approval_gate,
             quiet=bool(quiet),
+            request_timeout=request_timeout,
+            max_concurrent_requests=max_concurrent_requests,
         )
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()

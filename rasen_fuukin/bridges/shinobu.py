@@ -396,7 +396,12 @@ class RasenShinobuPlugin:
         prefer_global_home: bool = False,
         sensor_interval_sec: float = 15.0,
         async_ingest: bool | None = None,
+        ingest_queue_maxsize: int = 256,
     ) -> None:
+        if isinstance(ingest_queue_maxsize, bool) or not isinstance(ingest_queue_maxsize, int):
+            raise TypeError("ingest_queue_maxsize must be a positive integer")
+        if ingest_queue_maxsize <= 0:
+            raise ValueError("ingest_queue_maxsize must be > 0")
         self._home: Path | str | None = home
         self._db_path: Path | str | None = db_path
         self._engine: RasenEngine | None = engine
@@ -408,31 +413,40 @@ class RasenShinobuPlugin:
         self._prefer_global_home: bool = bool(prefer_global_home)
         self._sensor_interval_sec: float = max(0.0, float(sensor_interval_sec))
         self._async_ingest: bool = (engine is None) if async_ingest is None else bool(async_ingest)
-        self._ingest_queue: queue.Queue[Callable[[], None] | None] | None = None
+        self._ingest_queue_maxsize = ingest_queue_maxsize
+        self._ingest_queue: queue.Queue[Callable[[], None]] | None = None
+        self._ingest_dropped_count: int = 0
+        self._ingest_failed_count: int = 0
+        self._last_ingest_error: str = ""
+        self._ingest_stop_event = threading.Event()
         self._ingest_thread: threading.Thread | None = None
         self._orphan_ingest_thread: threading.Thread | None = None
         self._ingest_lock = threading.Lock()
         self._engine_lock = threading.RLock()
         self._closed: bool = False
 
-    def _ensure_ingest_worker(self) -> queue.Queue[Callable[[], None] | None] | None:
+    def _ensure_ingest_worker(self) -> queue.Queue[Callable[[], None]] | None:
         with self._ingest_lock:
             if self._closed:
                 return None
             if self._ingest_queue is None:
-                self._ingest_queue = queue.Queue()
+                self._ingest_queue = queue.Queue(maxsize=self._ingest_queue_maxsize)
             if self._ingest_thread is None or not self._ingest_thread.is_alive():
                 work_queue = self._ingest_queue
 
                 def _worker() -> None:
-                    while True:
-                        task = work_queue.get()
+                    while not self._ingest_stop_event.is_set() or not work_queue.empty():
                         try:
-                            if task is None:
-                                return
+                            task = work_queue.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        try:
                             task()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOGGER.warning("RasenShinobuPlugin async ingest task failed: %s", exc)
+                            with self._ingest_lock:
+                                self._ingest_failed_count += 1
+                                self._last_ingest_error = f"{type(exc).__name__}: {exc}"
                         finally:
                             work_queue.task_done()
 
@@ -448,22 +462,36 @@ class RasenShinobuPlugin:
         work_queue = self._ensure_ingest_worker()
         if work_queue is None:
             return False
-        work_queue.put(fn)
-        return True
+        with self._ingest_lock:
+            if self._closed:
+                return False
+            try:
+                work_queue.put_nowait(fn)
+            except queue.Full:
+                self._ingest_dropped_count += 1
+                _LOGGER.warning("RasenShinobuPlugin async ingest queue full; task dropped")
+                return False
+            return True
+
+    def ingest_stats(self) -> dict[str, Any]:
+        with self._ingest_lock:
+            return {
+                "queued": self._ingest_queue.qsize() if self._ingest_queue is not None else 0,
+                "maxsize": self._ingest_queue_maxsize,
+                "dropped_count": self._ingest_dropped_count,
+                "failed_count": self._ingest_failed_count,
+                "last_error": self._last_ingest_error,
+            }
 
     def _drain_ingest_worker(self, timeout: float = 20.0) -> bool:
         with self._ingest_lock:
             self._closed = True
-            work_queue = self._ingest_queue
+            self._ingest_stop_event.set()
             worker_thread = self._ingest_thread
             orphan_thread = self._orphan_ingest_thread
-            self._ingest_queue = None
-            self._ingest_thread = None
             if orphan_thread is not None and not orphan_thread.is_alive():
                 self._orphan_ingest_thread = None
                 orphan_thread = None
-        if work_queue is not None:
-            work_queue.put(None)
         threads_to_join: list[threading.Thread] = []
         if orphan_thread is not None:
             threads_to_join.append(orphan_thread)

@@ -18,38 +18,53 @@ VALID_FRAMINGS: frozenset[str] = frozenset({"auto", "ndjson", "content-length"})
 
 
 MAX_MESSAGE_BYTES: int = 16 * 1024 * 1024
+MAX_HEADER_LINE_BYTES: int = 64 * 1024
+MAX_HEADER_COUNT: int = 64
 
 
 class _FramedParseError(ValueError):
     """Parse error carrying the framing style already detected on the wire."""
 
-    def __init__(self, message: str, *, detected_framing: str) -> None:
+    def __init__(self, message: str, *, detected_framing: str, fatal: bool = False) -> None:
         super().__init__(message)
         self.detected_framing = detected_framing
+        self.fatal = fatal
 
 
 def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
     """Read one JSON-RPC message in either Content-Length or NDJSON framing."""
     while True:
-        first_line = stream.readline()
+        first_line = stream.readline(MAX_MESSAGE_BYTES + 1)
         if not first_line:
             return None, "ndjson"
-        if first_line in (b"\r\n", b"\n"):
-            continue
-
         decoded = first_line.decode("utf-8", errors="replace")
         stripped = decoded.strip()
+        framing = "content-length" if stripped.lower().startswith("content-length:") else "ndjson"
+        if len(first_line) > MAX_MESSAGE_BYTES or (len(first_line) == MAX_MESSAGE_BYTES and not first_line.endswith(b"\n")):
+            raise _FramedParseError(
+                f"MCP first line exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)",
+                detected_framing=framing,
+                fatal=True,
+            )
         if not stripped:
             continue
 
-        if stripped.lower().startswith("content-length:"):
+        if framing == "content-length":
             headers: dict[str, str] = {}
             key, _, val = stripped.partition(":")
             headers[key.strip().lower()] = val.strip()
+            header_count = 1
             while True:
-                header_line = stream.readline()
+                header_line = stream.readline(MAX_HEADER_LINE_BYTES + 1)
                 if not header_line or header_line in (b"\r\n", b"\n"):
                     break
+                header_count += 1
+                if header_count > MAX_HEADER_COUNT or len(header_line) > MAX_HEADER_LINE_BYTES or (len(header_line) == MAX_HEADER_LINE_BYTES and not header_line.endswith(b"\n")):
+                    raise _FramedParseError(
+                        "MCP header line or count exceeds maximum allowed size",
+                        detected_framing="content-length",
+                        fatal=True,
+                    )
                 h_str = header_line.decode("utf-8", errors="replace").strip()
                 if ":" in h_str:
                     h_key, _, h_val = h_str.partition(":")
@@ -72,6 +87,7 @@ def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
                 raise _FramedParseError(
                     f"Content-Length exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)",
                     detected_framing="content-length",
+                    fatal=True,
                 )
 
             body = stream.read(content_length)
@@ -96,11 +112,6 @@ def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
                 )
             return payload, "content-length"
 
-        if len(first_line) > MAX_MESSAGE_BYTES:
-            raise _FramedParseError(
-                f"NDJSON line exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)",
-                detected_framing="ndjson",
-            )
         try:
             payload = json.loads(stripped)
         except json.JSONDecodeError as exc:
@@ -265,6 +276,8 @@ class RasenMCPServer:
                     self._error(None, -32700, f"Parse error: {exc}"),
                     framing=err_framing,
                 )
+                if getattr(exc, "fatal", False):
+                    break
                 continue
 
             if message is None:

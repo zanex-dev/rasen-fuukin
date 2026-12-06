@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator, Mapping
 import uuid
 
 TAIL_READ_BYTES: int = 16 * 1024
+DEFAULT_MAX_SYNC_BYTES: int = 4 * 1024 * 1024
 HOT_GRACE_SEC: float = 5.0
 COOLING_START_SEC: float = 190.0
 CACHE_SAFE_TTL_SEC: float = 250.0
@@ -546,7 +547,13 @@ class ThermalRadar:
         home: Path | str,
         *,
         clock: Callable[[], float] | None = None,
+        max_sync_bytes: int = DEFAULT_MAX_SYNC_BYTES,
     ) -> None:
+        if isinstance(max_sync_bytes, bool) or not isinstance(max_sync_bytes, int):
+            raise TypeError("max_sync_bytes must be a positive integer")
+        if max_sync_bytes <= 0:
+            raise ValueError("max_sync_bytes must be > 0")
+        self._max_sync_bytes = max_sync_bytes
         self.home: Path = Path(home)
         self.cursor_path: Path = self.home / _CURSOR_FILENAME
         self._clock: Callable[[], float] = clock if clock is not None else time.time
@@ -831,7 +838,7 @@ class ThermalRadar:
                 "ingest_result": None,
             }
 
-        raw_delta, actual_size, _ = _read_raw_shared(target, offset=read_offset)
+        raw_delta, actual_size, _ = _read_raw_shared(target, offset=read_offset, max_bytes=self._max_sync_bytes)
         if not raw_delta:
             return {
                 **base_result,
@@ -854,7 +861,7 @@ class ThermalRadar:
                 "synced": False,
                 "skipped_hot": False,
                 "skipped_warm": False,
-                "reason": "incomplete_line",
+                "reason": "line_too_large" if len(raw_delta) == self._max_sync_bytes else "incomplete_line",
                 "previous_offset": prev_offset,
                 "new_offset": read_offset,
                 "bytes_read": 0,
