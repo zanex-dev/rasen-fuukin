@@ -609,6 +609,8 @@ class RasenLoopbackServer:
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
         self._closed = False
+        self._serving: bool = False
+        self._serve_thread_id: int | None = None
 
     @property
     def host(self) -> str:
@@ -650,10 +652,10 @@ class RasenLoopbackServer:
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("RasenLoopbackServer has already been closed")
-            if self._thread is not None and self._thread.is_alive():
+            if self._serving or (self._thread is not None and self._thread.is_alive()):
                 return self
             self._thread = threading.Thread(
-                target=self._httpd.serve_forever,
+                target=self._run_serve_forever,
                 kwargs={"poll_interval": 0.05},
                 name="rasen-loopback-server",
                 daemon=True,
@@ -663,7 +665,22 @@ class RasenLoopbackServer:
 
     def serve_forever(self, poll_interval: float = 0.05) -> None:
         """Serve synchronously until ``stop()`` / ``shutdown()`` is called."""
-        self._httpd.serve_forever(poll_interval=poll_interval)
+        self._run_serve_forever(poll_interval)
+
+    def _run_serve_forever(self, poll_interval: float = 0.05) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            if self._serving:
+                raise RuntimeError("RasenLoopbackServer is already serving")
+            self._serving = True
+            self._serve_thread_id = threading.get_ident()
+        try:
+            self._httpd.serve_forever(poll_interval=poll_interval)
+        finally:
+            with self._state_lock:
+                self._serving = False
+                self._serve_thread_id = None
 
     def stop(self) -> None:
         """Stop serving and close the listening socket cleanly (idempotent)."""
@@ -674,15 +691,18 @@ class RasenLoopbackServer:
             self._closed = True
             thread_to_join = self._thread
             self._thread = None
+            serving = self._serving
+            serve_thread_id = self._serve_thread_id
         try:
-            self._httpd.shutdown()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
+            if serving:
+                if serve_thread_id == threading.get_ident():
+                    # BaseServer.shutdown() waits on this very loop; only request its exit.
+                    self._httpd._BaseServer__shutdown_request = True
+                else:
+                    self._httpd.shutdown()
+        finally:
             self._httpd.server_close()
-        except Exception:  # noqa: BLE001
-            pass
-        if thread_to_join is not None and thread_to_join.is_alive():
+        if thread_to_join is not None and thread_to_join.ident != threading.get_ident():
             thread_to_join.join(timeout=3.0)
 
     def close(self) -> None:

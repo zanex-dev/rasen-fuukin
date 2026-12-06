@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
+import errno
 import hashlib
 import hmac
 import json
@@ -30,6 +31,7 @@ import secrets
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import zipfile
@@ -52,6 +54,8 @@ _MASTER_KEY_FIELD: str = "_master_key_hex"
 _SECRETS_FIELD: str = "secrets"
 _SAFE_INNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_PATH_LOCKS: dict[str, Any] = {}
+_PATH_LOCKS_LOCK = threading.Lock()
 
 __all__ = [
     "AAD_INTENTION",
@@ -277,6 +281,50 @@ class SecretVault:
         else:
             self.vault_path = Path(vault_path)
 
+    @contextmanager
+    def _exclusive(self):
+        path = self.vault_path.resolve()
+        with _PATH_LOCKS_LOCK:
+            lock = _PATH_LOCKS.setdefault(os.path.normcase(str(path)), threading.RLock())
+        with lock:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lock_file = open(str(path) + ".lock", "a+b")
+            except (PermissionError, FileNotFoundError):
+                if path.exists():
+                    raise
+                # In-memory substitutes may have no writable backing directory.
+                yield
+                return
+            with lock_file:
+                if os.name == "nt":
+                    import msvcrt
+
+                    if os.fstat(lock_file.fileno()).st_size == 0:
+                        lock_file.write(b"\0")
+                        lock_file.flush()
+                    lock_file.seek(0)
+                    while True:
+                        try:
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as exc:
+                            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                                raise
+                            time.sleep(0.005)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if os.name == "nt":
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
     def _read_strict(self) -> tuple[dict[str, Any], bool]:
         """Strictly read and decode the vault; raises ValueError on corruption.
 
@@ -349,20 +397,21 @@ class SecretVault:
         clobber an existing vault.
         """
         require_strict = bool(strict or for_update)
-        if not self.vault_path.exists():
-            return {}
-        try:
-            data, was_legacy = self._read_strict()
-        except ValueError:
-            if require_strict:
-                raise
-            return {}
-        if was_legacy and not require_strict:
+        with nullcontext() if require_strict else self._exclusive():
+            if not self.vault_path.exists():
+                return {}
             try:
-                self.save(data)
-            except OSError:
-                pass
-        return data
+                data, was_legacy = self._read_strict()
+            except ValueError:
+                if require_strict:
+                    raise
+                return {}
+            if was_legacy and not require_strict:
+                try:
+                    self.save(data)
+                except OSError:
+                    pass
+            return data
 
     def save(self, data: Mapping[str, Any]) -> None:
         """Atomically persist vault payload using Win32 DPAPI or POSIX 0600."""
@@ -396,7 +445,14 @@ class SecretVault:
                 json.dump(envelope, fh, ensure_ascii=False, sort_keys=True)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_path, str(self.vault_path))
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_path, str(self.vault_path))
+                    break
+                except PermissionError:
+                    if sys.platform != "win32" or attempt == 7:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
             if sys.platform != "win32":
                 os.chmod(str(self.vault_path), 0o600)
         except Exception:
@@ -426,30 +482,32 @@ class SecretVault:
         Uses strict loading so a corrupted vault raises ``ValueError`` instead
         of being silently overwritten with a fresh key.
         """
-        data = self.load(for_update=True)
-        existing = data.get(_MASTER_KEY_FIELD)
-        if existing is not None:
-            if not isinstance(existing, str) or not _HEX_64_RE.fullmatch(existing):
-                raise ValueError(
-                    f"Corrupted master key entry in {self.vault_path}"
-                )
-            return bytes.fromhex(existing)
+        with self._exclusive():
+            data = self.load(for_update=True)
+            existing = data.get(_MASTER_KEY_FIELD)
+            if existing is not None:
+                if not isinstance(existing, str) or not _HEX_64_RE.fullmatch(existing):
+                    raise ValueError(
+                        f"Corrupted master key entry in {self.vault_path}"
+                    )
+                return bytes.fromhex(existing)
 
-        key_bytes = secrets.token_bytes(32)
-        data[_MASTER_KEY_FIELD] = key_bytes.hex()
-        self.save(data)
-        return key_bytes
+            key_bytes = secrets.token_bytes(32)
+            data[_MASTER_KEY_FIELD] = key_bytes.hex()
+            self.save(data)
+            return key_bytes
 
     def set_secret(self, k: str, v: str) -> None:
         """Store or update a string secret under key ``k`` (refuses bad files)."""
         key_name = _validate_secret_name(k)
         if not isinstance(v, str):
             raise TypeError("secret value must be a string")
-        data = self.load(for_update=True)
-        sec_map = self._extract_secrets_map(data)
-        sec_map[key_name] = v
-        data[_SECRETS_FIELD] = sec_map
-        self.save(data)
+        with self._exclusive():
+            data = self.load(for_update=True)
+            sec_map = self._extract_secrets_map(data)
+            sec_map[key_name] = v
+            data[_SECRETS_FIELD] = sec_map
+            self.save(data)
 
     def get_secret(
         self, k: str, default: str | None = None, *, strict: bool = True
@@ -463,16 +521,17 @@ class SecretVault:
     def delete_secret(self, k: str) -> bool:
         """Delete secret ``k`` if present (refuses corrupted vault files)."""
         key_name = _validate_secret_name(k)
-        if not self.vault_path.exists():
-            return False
-        data = self.load(for_update=True)
-        sec_map = self._extract_secrets_map(data)
-        if key_name not in sec_map:
-            return False
-        del sec_map[key_name]
-        data[_SECRETS_FIELD] = sec_map
-        self.save(data)
-        return True
+        with self._exclusive():
+            if not self.vault_path.exists():
+                return False
+            data = self.load(for_update=True)
+            sec_map = self._extract_secrets_map(data)
+            if key_name not in sec_map:
+                return False
+            del sec_map[key_name]
+            data[_SECRETS_FIELD] = sec_map
+            self.save(data)
+            return True
 
     def list_keys(self, *, strict: bool = True) -> list[str]:
         """Return sorted secret keys stored in the vault."""

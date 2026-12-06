@@ -10,7 +10,9 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import threading
+import time
 from typing import Any, Iterator, Mapping
 
 GENESIS_HASH: str = "0" * 64
@@ -193,7 +195,14 @@ class AuditChainLedger:
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-            os.replace(tmp_path, sidecar)
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_path, sidecar)
+                    break
+                except PermissionError:
+                    if sys.platform != "win32" or attempt == 7:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
             try:
                 os.chmod(sidecar, 0o600)
             except OSError:

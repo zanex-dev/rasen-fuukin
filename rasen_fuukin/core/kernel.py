@@ -425,25 +425,6 @@ class RasenKernel:
     # ------------------------------------------------------------------
     # Plugin registration & entry_points discovery
     # ------------------------------------------------------------------
-    def _rollback_plugin(self, plugin_name: str) -> None:
-        self.hooks.unregister_plugin(plugin_name)
-        for cmd_name in [
-            key for key, spec in self._cli_commands.items() if spec.plugin_name == plugin_name
-        ]:
-            self._cli_commands.pop(cmd_name, None)
-        for kind, bucket in self._providers.items():
-            removed_names = [
-                key for key, spec in bucket.items() if spec.plugin_name == plugin_name
-            ]
-            for key in removed_names:
-                bucket.pop(key, None)
-            if self._default_providers.get(kind) in removed_names:
-                next_default = next(iter(bucket.keys()), None)
-                if next_default is None:
-                    self._default_providers.pop(kind, None)
-                else:
-                    self._default_providers[kind] = next_default
-
     def register_plugin(
         self,
         plugin: Any,
@@ -461,6 +442,11 @@ class RasenKernel:
             return record
 
         invoked_slots: list[str] = []
+        cli_snapshot = dict(self._cli_commands)
+        providers_snapshot = {k: dict(v) for k, v in self._providers.items()}
+        defaults_snapshot = dict(self._default_providers)
+        hooks_snapshot = {k: list(v) for k, v in self.hooks._entries.items()}
+        hooks_seq = self.hooks._seq
         prev_owner = self._active_plugin_name
         self._active_plugin_name = plugin_name
         try:
@@ -470,7 +456,11 @@ class RasenKernel:
                     slot_fn(self)
                     invoked_slots.append(slot_name)
         except Exception as exc:  # noqa: BLE001 — fault isolation boundary
-            self._rollback_plugin(plugin_name)
+            self._cli_commands = cli_snapshot
+            self._providers = providers_snapshot
+            self._default_providers = defaults_snapshot
+            self.hooks._entries = hooks_snapshot
+            self.hooks._seq = hooks_seq
             logger.warning("Plugin %r failed during registration: %s", plugin_name, exc)
             record = PluginRecord(
                 name=plugin_name,
