@@ -247,6 +247,48 @@ class AuditAppendTests(unittest.TestCase):
                 ledger._write_sidecar_anchor(seq, "hash", compute_anchor_mac(b"key", seq, "hash"))
             self.assertEqual(json.loads(Path(f"{db}.audit_anchor").read_text(encoding="utf-8"))["head_seq"], 5)
 
+    def test_sidecar_transient_lag_recovers_while_tamper_stays_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "audit.db"
+            ledger = AuditChainLedger(db, anchor_key=b"key")
+            self.addCleanup(ledger.close)
+            first = ledger.append("first", "id", {}, now_iso=TS)
+            second = ledger.append("second", "id", {}, now_iso=TS)
+            stale_anchor = (1, first["entry_hash"], compute_anchor_mac(b"key", 1, first["entry_hash"]))
+            current_anchor = (2, second["entry_hash"], compute_anchor_mac(b"key", 2, second["entry_hash"]))
+
+            # Transient PermissionError/lag behind an authenticated DB anchor recovers within retry window.
+            orig_read = ledger._read_sidecar_anchor
+            sequence = iter([("corrupt", None), ("ok", stale_anchor), ("ok", current_anchor)])
+
+            def _lag_then_real():
+                nxt = next(sequence, None)
+                return orig_read() if nxt is None else nxt
+
+            with patch("rasen_fuukin.security.audit_chain.time.sleep", return_value=None):
+                with patch.object(ledger, "_read_sidecar_anchor", side_effect=_lag_then_real):
+                    third = ledger.append("third", "id", {}, now_iso=NOW)
+            self.assertEqual(third["seq"], 3)
+            self.assertTrue(ledger.verify_chain()["ok"])
+
+            # Persistent stale sidecar (rollback attack) still fails closed after retry budget.
+            with patch("rasen_fuukin.security.audit_chain.time.sleep", return_value=None):
+                with patch.object(ledger, "_read_sidecar_anchor", return_value=("ok", stale_anchor)) as mocked_read:
+                    with self.assertRaisesRegex(ValueError, "refusing append"):
+                        ledger.append("fourth", "id", {}, now_iso=NOW)
+            self.assertEqual(mocked_read.call_count, 10)
+            self.assertEqual(len(ledger.list_entries()), 3)
+
+            # Tampered MAC at current or higher seq breaks immediately without waiting.
+            forged = (3, third["entry_hash"], "bad-mac")
+            with patch("rasen_fuukin.security.audit_chain.time.sleep", return_value=None) as mocked_sleep:
+                with patch.object(ledger, "_read_sidecar_anchor", return_value=("ok", forged)) as mocked_read:
+                    with self.assertRaisesRegex(ValueError, "refusing append"):
+                        ledger.append("fourth", "id", {}, now_iso=NOW)
+            self.assertEqual(mocked_read.call_count, 1)
+            mocked_sleep.assert_not_called()
+            self.assertEqual(len(ledger.list_entries()), 3)
+
     def test_epoch_vault_without_explicit_verify_callback_refuses_tamper_laundering(self):
         from rasen_fuukin.plugins.epoch_vault import EpochColdVault
 

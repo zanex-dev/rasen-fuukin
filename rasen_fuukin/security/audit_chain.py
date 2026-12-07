@@ -229,10 +229,20 @@ class AuditChainLedger:
         sidecar = self._sidecar_path()
         if sidecar is None or not sidecar.exists():
             return "missing", None
+        raw = ""
+        for attempt in range(8):
+            try:
+                raw = sidecar.read_text(encoding="utf-8")
+                break
+            except PermissionError:
+                if sys.platform != "win32" or attempt == 7:
+                    return "corrupt", None
+                time.sleep(0.005 * (attempt + 1))
+            except (OSError, UnicodeDecodeError):
+                return "corrupt", None
         try:
-            raw = sidecar.read_text(encoding="utf-8")
             parsed = json.loads(raw)
-        except (OSError, UnicodeDecodeError, ValueError):
+        except ValueError:
             return "corrupt", None
         if not isinstance(parsed, dict):
             return "corrupt", None
@@ -349,20 +359,33 @@ class AuditChainLedger:
                 for callbacks in self._hub._post_commit_stack for cb in callbacks
             )
             if anchor_key is not None and not self._is_memory and not pending:
-                state, data = self._read_sidecar_anchor()
-                if state == "missing":
-                    if prev_seq > 0 and not self._allow_legacy_anchor_migration:
-                        valid = False
-                else:
-                    valid = (
-                        valid
-                        and state == "ok"
+                expected_mac = compute_anchor_mac(anchor_key, prev_seq, prev_hash)
+                sidecar_valid = False
+                for attempt in range(10):
+                    state, data = self._read_sidecar_anchor()
+                    if state == "missing":
+                        sidecar_valid = prev_seq == 0 or self._allow_legacy_anchor_migration
+                        if sidecar_valid or not valid or prev_seq == 0:
+                            break
+                    elif (
+                        state == "ok"
                         and data is not None
                         and data[:2] == (prev_seq, prev_hash)
-                        and hmac.compare_digest(
-                            compute_anchor_mac(anchor_key, prev_seq, prev_hash), data[2]
-                        )
-                    )
+                        and hmac.compare_digest(expected_mac, data[2])
+                    ):
+                        sidecar_valid = True
+                        break
+                    else:
+                        # Cross-process post-commit sidecar write may trail SQLite COMMIT by a few ms.
+                        if not valid or (
+                            state == "ok"
+                            and data is not None
+                            and data[0] >= prev_seq
+                        ):
+                            break
+                    if attempt < 9:
+                        time.sleep(0.01)
+                valid = valid and sidecar_valid
         except (TypeError, ValueError):
             valid = False
         if not valid:
