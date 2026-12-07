@@ -23,6 +23,7 @@ import sys
 import threading
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
@@ -612,7 +613,11 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
                 self.exclusive_addr_enabled = True
             except OSError:
                 self.exclusive_addr_enabled = False
-        super().server_bind()
+        # Skip HTTPServer.server_bind's implicit socket.getfqdn() DNS lookup, which stalls on macOS loopback binds.
+        TCPServer.server_bind(self)
+        bound_host, bound_port = self.server_address[:2]
+        self.server_name = str(bound_host)
+        self.server_port = int(bound_port)
 
 
 class RasenLoopbackServer:

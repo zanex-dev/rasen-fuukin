@@ -146,8 +146,11 @@ class Wave2ATests(unittest.TestCase):
                         with socket.create_connection(server.server_address, timeout=2) as slow:
                             slow.sendall(partial)
                             data = b""
-                            while chunk := slow.recv(4096):
-                                data += chunk
+                            try:
+                                while chunk := slow.recv(4096):
+                                    data += chunk
+                            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                                pass
                             self.assertTrue(not data or b"408" in data)
                     self.assertEqual(errors.getvalue(), "")
                 with closing(http.client.HTTPConnection(server.host, server.port, timeout=2)) as connection:
