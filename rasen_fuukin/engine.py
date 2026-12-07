@@ -83,7 +83,7 @@ if TYPE_CHECKING:
     from rasen_fuukin.plugins.thermal_radar import ThermalRadar
 
 DEFAULT_DB_FILENAME: str = "rasen_fuukin.db"
-ENGINE_VERSION: str = "0.6.0"
+ENGINE_VERSION: str = "0.7.0"
 _DOMAIN_SET: frozenset[str] = frozenset(LOCKED_DOMAINS)
 _TERMINAL_STATUSES: frozenset[str] = frozenset({"enacted", "self_cancelled", "expired"})
 _ROI_SAVED_TOKENS_BREAK_SEAL: int = 2_400

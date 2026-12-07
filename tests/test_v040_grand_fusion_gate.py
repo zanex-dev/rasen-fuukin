@@ -58,14 +58,14 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
 
 class TestV040GrandFusionGate(unittest.TestCase):
     def test_v040_version_exports_and_dual_mode_6_plugins(self) -> None:
-        self.assertEqual(rasen_fuukin.__version__, "0.6.0")
-        self.assertEqual(ENGINE_VERSION, "0.6.0")
-        self.assertEqual(SERVER_VERSION, "0.6.0")
+        self.assertEqual(rasen_fuukin.__version__, "0.7.0")
+        self.assertEqual(ENGINE_VERSION, "0.7.0")
+        self.assertEqual(SERVER_VERSION, "0.7.0")
 
         pyproject_raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         pyproject = tomllib.loads(pyproject_raw)
         project = pyproject["project"]
-        self.assertEqual(project["version"], "0.6.0")
+        self.assertEqual(project["version"], "0.7.0")
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(
             set(project["entry-points"]["rasen_fuukin.plugins"].keys()),
@@ -176,7 +176,7 @@ class TestV040GrandFusionGate(unittest.TestCase):
 
                 # 4. Engine status & industrial pulse banner
                 st = engine.status(now_iso="2026-11-28T19:40:00Z")
-                self.assertEqual(st["version"], "0.6.0")
+                self.assertEqual(st["version"], "0.7.0")
                 self.assertEqual(st["economics"]["entries"], 1)
                 self.assertEqual(st["economics"]["net_roi_usd"], entry["net_roi_usd"])
                 self.assertTrue(st["cold_vault"]["available"])
@@ -189,7 +189,7 @@ class TestV040GrandFusionGate(unittest.TestCase):
                 self.assertEqual(st["thermal"]["cliff_hard_tokens"], CLIFF_HARD_TOKENS)
 
                 banner = engine.render_pulse_banner(now_iso="2026-11-28T19:40:00Z")
-                self.assertIn("Rasen-Fuukin v0.6.0", banner)
+                self.assertIn("Rasen-Fuukin v0.7.0", banner)
                 self.assertIn(entry["net_roi_usd"], banner)
                 self.assertIn("Cold Vault:", banner)
                 self.assertIn("epochs=1", banner)
@@ -438,7 +438,7 @@ class TestV040GrandFusionGate(unittest.TestCase):
             # 5. status pulse banner human output
             code, out, err = _run_cli(["--home", home_dir, "status"])
             self.assertEqual(code, 0, err)
-            self.assertIn("Rasen-Fuukin v0.6.0", out)
+            self.assertIn("Rasen-Fuukin v0.7.0", out)
             self.assertIn("ROI Ledger:", out)
             self.assertIn("Cold Vault:", out)
             self.assertIn("Thermal Radar:", out)

@@ -1,12 +1,12 @@
 <h1 align="center">Rasen-Fuukin (螺旋风琴)</h1>
 
 <p align="center">
-  <strong>纯 Python 3.15+ 零依赖前瞻意图调度与注意力经济学微内核（<code>v0.6.0</code>）—— 螺旋音筒触发栓、封绝只读预演沙箱、乘法显著性破封 VoI 闸门、100% 锁定 L0 前缀耳语蓄水池与 7 位小数反主动税算力账本。</strong>
+  <strong>纯 Python 3.15+ 零依赖前瞻意图调度与注意力经济学微内核（<code>v0.7.0</code>）—— 螺旋音筒触发栓、封绝只读预演沙箱、乘法显著性破封 VoI 闸门、100% 锁定 L0 前缀耳语蓄水池与 7 位小数反主动税算力账本。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml/badge.svg" /></a>
-  <a href="pyproject.toml"><img alt="Version 0.6.0" src="https://img.shields.io/badge/Version-0.6.0-38bdf8?style=flat-square" /></a>
+  <a href="pyproject.toml"><img alt="Version 0.7.0" src="https://img.shields.io/badge/Version-0.7.0-38bdf8?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48?style=flat-square" /></a>
   <a href="pyproject.toml"><img alt="Python 3.15+ (0 deps)" src="https://img.shields.io/badge/Python-3.15%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
   <img alt="100% L0 KV Cache Locked" src="https://img.shields.io/badge/L0%20KV%20Cache-100%25%20Locked-d97706?style=flat-square" />

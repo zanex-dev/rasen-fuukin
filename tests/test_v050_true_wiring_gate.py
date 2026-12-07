@@ -70,14 +70,14 @@ class _RecordingCardBridge:
 
 class TestV050TrueWiringGate(unittest.TestCase):
     def test_v050_version_8_plugins_dual_mode_and_banner_assets(self) -> None:
-        self.assertEqual(rasen_fuukin.__version__, "0.6.0")
-        self.assertEqual(ENGINE_VERSION, "0.6.0")
-        self.assertEqual(SERVER_VERSION, "0.6.0")
+        self.assertEqual(rasen_fuukin.__version__, "0.7.0")
+        self.assertEqual(ENGINE_VERSION, "0.7.0")
+        self.assertEqual(SERVER_VERSION, "0.7.0")
 
         pyproject_raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         pyproject = tomllib.loads(pyproject_raw)
         project = pyproject["project"]
-        self.assertEqual(project["version"], "0.6.0")
+        self.assertEqual(project["version"], "0.7.0")
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(
             set(project["entry-points"]["rasen_fuukin.plugins"].keys()),

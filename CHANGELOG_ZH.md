@@ -6,6 +6,29 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.7.0] - 2026-12-07 — Python 3.15+ 基线升级、工业级封绝沙箱、PM-Bench v2.0 与 Wave 1–2 全栈加固
+
+将 **`rasen-fuukin`（螺旋风琴）** 升级至现代 **Python `>= 3.15` 零第三方依赖（`dependencies = []`）** 基线，正式交付 **Upgrade A（工业级隔离 `FuzetsuSandbox`）** 与 **Upgrade B（`PM-Bench v2.0` 12 维真实引擎对抗靶场与 CLI 门禁）**，并完成 Wave 1–2 全量并发、审计锚点与防篡改收口加固（裸核与全插件双模 **`478` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
+
+### 运行基线与工程工具链
+- **Python 3.15+ 原生基线（`pyproject.toml`, `.github/workflows/ci.yml`）**：
+  - 将 `requires-python` 升级至 `>=3.15`，移除历史旧版兼容胶水，保持零第三方依赖底座。
+
+### 核心能力升级（Upgrade A & Upgrade B）
+- **工业级封绝预演沙箱隔离与遥测（`rasen_fuukin/fuzetsu/sandbox.py`）**：
+  - 引入全链 worker 线程隔离、流式字节预算白名单清洗、单 target 超时熔断器、协作式 `threading.Event` 取消、收敛后的时钟/取消生命周期管理与结构化 `status()` 遥测输出。
+- **`PM-Bench v2.0` 12 维真实引擎对抗靶场与 CLI 分数门禁（`rasen_fuukin/plugins/pm_bench.py`, `cli.py`）**：
+  - 在原有 6 维虚拟周基准之上新增 6 维真实引擎对抗维度（`rasen bench run --suite {v1,v2,all}`），支持 `--fail-below SCORE` 自动化门禁并优化 Markdown 成绩单渲染。
+
+### 安全装甲、审计链与并发一致性加固（Wave 1–2 与收口收敛）
+- **防篡改审计链、Windows 伴生锚点瞬态容错与封签防洗白（`security/audit_chain.py`, `security/vault.py`, `cylinder/store.py`）**：
+  - 强化规范化审计哈希、提交后再更新外部伴生锚点、覆盖导入时完整保留审计锚点，并在 Windows 跨进程瞬态可见性抖动下安全容错同时保持真篡改严格 `fail-closed`。
+  - 封堵篡改封签洗白路径、安全隔离损坏记录行、实现只读路径免写入可重入保险箱锁，并硬拦截跨源重定向凭据泄漏。
+- **独占回环网关、动作审批铁闸与引擎生命周期（`security/loopback_server.py`, `security/action_gate.py`, `core/kernel.py`, `engine.py`, `compiler/picker.py`）**：
+  - 加固 `L0` 可执行目标身份校验、消除回环服务关闭死锁、在并发预算打满时可靠非阻塞返回 `503`；补齐微内核插件注册原子回滚、关闭 `HTTPError` 响应流、修复引擎初始化句柄泄漏及 `TorchPicker` 中文相对时长与结单边界。
+- **存储、桥接与零 `ResourceWarning`（`storage/`, `plugins/*`, `bridges/*`）**：
+  - 新增 SQLite 持久化 `ProbeStateCache`、强化读前 I/O 字节上限、加锁限制并发探针与 `hybrid_matcher` `PPR` 缓存规模、将耳语评分移出写事务、保护 `EpochColdVault` 还原时的热库独白、限制 `Shinobu` 摄入队列容量、在 `Stdio MCP` 致命帧失步时果断停机，并将 `StarPanel` Tk 操作改为异步执行。
+
 ## [0.6.0] - 2026-11-29 — 三大微内核认知互通合体、Unicode v3 全语种分词与红队对抗安全加固
 
 在严守**零第三方依赖（`dependencies = []`）**、**仓间零硬耦合**与 **100% 锁定 `L0` Prompt KV 缓存前缀**的前提下，正式打通 **螺旋风琴（`rasen-fuukin`）× 忍野忍（`shinobu-core`）× 零时迷子（`reiji-maigo`）** 的运行时隔离边界，并完成全语种 `v3` 分词升级、五层安全装甲对抗加固与双语独立旗舰文档重构（双模 **`378/378` 项单测全绿**）。

@@ -199,7 +199,7 @@ from rasen_fuukin.storage import (
     get_schema_version,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",

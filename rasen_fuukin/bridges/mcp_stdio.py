@@ -13,7 +13,7 @@ from rasen_fuukin.engine import RasenEngine
 
 MCP_PROTOCOL_VERSION: str = "2024-11-05"
 SERVER_NAME: str = "rasen-fuukin"
-SERVER_VERSION: str = "0.6.0"
+SERVER_VERSION: str = "0.7.0"
 VALID_FRAMINGS: frozenset[str] = frozenset({"auto", "ndjson", "content-length"})
 
 

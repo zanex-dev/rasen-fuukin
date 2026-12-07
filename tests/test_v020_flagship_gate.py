@@ -39,13 +39,13 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
 
 class TestV020PackagingAndDualMode(unittest.TestCase):
     def test_version_and_pyproject_metadata(self) -> None:
-        self.assertEqual(rasen_fuukin.__version__, "0.6.0")
-        self.assertEqual(SERVER_VERSION, "0.6.0")
+        self.assertEqual(rasen_fuukin.__version__, "0.7.0")
+        self.assertEqual(SERVER_VERSION, "0.7.0")
 
         pyproject_raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         pyproject = tomllib.loads(pyproject_raw)
         project = pyproject["project"]
-        self.assertEqual(project["version"], "0.6.0")
+        self.assertEqual(project["version"], "0.7.0")
         self.assertEqual(project["readme"], "README.md")
         self.assertEqual(project["dependencies"], [])
 
@@ -334,7 +334,7 @@ class TestV020CliMcpAndStarPanel(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
                 )
                 assert init_resp is not None
-                self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.6.0")
+                self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.7.0")
 
                 call_resp = server.handle_request(
                     {

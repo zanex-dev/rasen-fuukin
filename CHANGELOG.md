@@ -6,6 +6,29 @@ All notable changes to **`rasen-fuukin`** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-07 — Python 3.15+ Baseline, Industrial FuzetsuSandbox, PM-Bench v2.0 & Full-Stack Wave 1–2 Hardening
+
+Upgrades **`rasen-fuukin`** to a modern **Python `>= 3.15` zero-dependency (`dependencies = []`)** baseline, ships **Upgrade A** (industrial-grade isolated `FuzetsuSandbox`) and **Upgrade B** (**PM-Bench v2.0** 12-dimension real-engine adversarial suite with CLI score gating), and closes every concurrency, audit-anchor, and seal-integrity edge uncovered across Waves 1–2 (**`478` dual-mode tests passing with `-W error::ResourceWarning`**).
+
+### Baseline & Tooling
+- **Python 3.15+ Native Baseline (`pyproject.toml`, `.github/workflows/ci.yml`)**:
+  - Upgraded `requires-python` to `>=3.15` and removed legacy compatibility shims while preserving zero third-party dependencies.
+
+### Major Functional Upgrades (Upgrade A & Upgrade B)
+- **Industrial `FuzetsuSandbox` Isolation & Telemetry (`rasen_fuukin/fuzetsu/sandbox.py`)**:
+  - Added full-chain worker thread isolation, streaming byte-budget allowlist sanitization, per-target timeout circuit breaker, cooperative `threading.Event` cancellation, hardened clock/cancel lifecycle management, and structured `status()` telemetry.
+- **`PM-Bench v2.0` 12-Dimension Adversarial Suite & CLI Gate (`rasen_fuukin/plugins/pm_bench.py`, `cli.py`)**:
+  - Expanded `PM-Bench` with 6 real-engine adversarial dimensions alongside the 6 virtual-week dimensions (`rasen bench run --suite {v1,v2,all}`), added `--fail-below SCORE` CI gating, and polished Markdown scorecard output.
+
+### Security, Audit-Chain & Seal Integrity (Waves 1–2 & Convergence)
+- **Tamper-Evident Audit Chain, Windows Sidecar Resilience & Seal Anti-Laundering (`security/audit_chain.py`, `security/vault.py`, `cylinder/store.py`)**:
+  - Enforced canonical audit hashing, post-commit external sidecar updates, audit-vault anchor preservation across overwrite imports, and Windows transient sidecar lag tolerance while keeping tampering strictly fail-closed.
+  - Closed tampered-seal laundering paths, isolated corrupt rows cleanly, made vault locks reentrant and write-free on read paths, and blocked cross-origin credential redirects.
+- **Loopback Server, Action Gate & Engine Lifecycle (`security/loopback_server.py`, `security/action_gate.py`, `core/kernel.py`, `engine.py`, `compiler/picker.py`)**:
+  - Hardened `L0` target executable identity checks, eliminated loopback shutdown deadlocks, enforced reliable non-blocking `503` rejection under budget pressure, added atomic kernel plugin rollback, fixed `HTTPError` stream closure, prevented engine init hub leaks, and fixed `TorchPicker` Chinese relative-duration and completion edge cases.
+- **Storage, Bridges & Zero `ResourceWarning` (`storage/`, `plugins/*`, `bridges/*`)**:
+  - Added SQLite-backed `ProbeStateCache`, enforced pre-read I/O byte limits, capped inflight probes and `hybrid_matcher` PPR graph caches under locks, split whisper scoring out of write transactions, protected hot monologues on `EpochColdVault` restore, bounded `Shinobu` ingest queues, halted `Stdio MCP` on fatal framing desync, and moved `StarPanel` Tk actions to async execution.
+
 ## [0.6.0] - 2026-11-29 — Tri-System Cognitive Runtime Unification, Unicode v3 FTS & Adversarial Security Hardening
 
 Breaks down the runtime isolation wall between **`rasen-fuukin`**, **`shinobu-core` (忍野忍)**, and **`reiji-maigo` (零时迷子)** while keeping **zero hard cross-dependencies (`dependencies = []`)** and a **100% locked `L0` Prompt KV Cache**, paired with Schema `v3` full-Unicode indexing, five-layer adversarial security hardening, and standalone bilingual flagship documentation (**`378/378` tests passing**).
