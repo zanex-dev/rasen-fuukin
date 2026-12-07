@@ -159,6 +159,29 @@ class Wave2ATests(unittest.TestCase):
                         self.assertEqual(response.status, 200)
                         response.read()
 
+    def test_loopback_busy_drains_late_request_without_rst(self):
+        started, release = threading.Event(), threading.Event()
+        def dispatch(*_):
+            started.set()
+            release.wait(2)
+            return {"ok": True}
+        with RasenLoopbackServer(max_concurrent_requests=1, request_timeout=0.5, require_admin_token=False, dispatch_fn=dispatch) as server:
+            with closing(http.client.HTTPConnection(server.host, server.port, timeout=2)) as first, closing(http.client.HTTPConnection(server.host, server.port, timeout=2)) as second:
+                try:
+                    first.request("POST", "/v1/tick", b"{}", {"X-Rasen-Request-Id": "wave2a-late-first", "Connection": "close"})
+                    self.assertTrue(started.wait(1))
+                    second.connect()
+                    time.sleep(0.025)
+                    second.request("GET", "/v1/health")
+                    with second.getresponse() as response:
+                        self.assertEqual(response.status, 503)
+                        self.assertIn(b"busy", response.read())
+                finally:
+                    release.set()
+                with first.getresponse() as accepted:
+                    self.assertEqual(accepted.status, 200)
+                    accepted.read()
+
     def test_ingest_backpressure_errors_drain_and_no_resurrection(self):
         engine = Mock()
         plugin = RasenShinobuPlugin(engine=engine, ingest_queue_maxsize=2)

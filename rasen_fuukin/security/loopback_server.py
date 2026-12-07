@@ -21,6 +21,7 @@ import select
 import socket
 import sys
 import threading
+import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
@@ -564,30 +565,113 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         self.approval_gate: ActionProposalGate | None = approval_gate
         self.quiet: bool = quiet
         self.exclusive_addr_enabled: bool = False
+        self._linger_lock = threading.Lock()
+        self._lingering: deque[tuple[socket.socket, float]] = deque()
+        self._linger_thread: threading.Thread | None = None
+        self._linger_closing = False
         super().__init__(server_address, _RasenRequestHandler, bind_and_activate=True)
+
+    @staticmethod
+    def _drain_pending_bytes(sock: socket.socket, *, initial_wait: float) -> None:
+        wait = max(0.0, initial_wait)
+        while True:
+            ready, _, _ = select.select([sock], [], [], wait)
+            if not ready:
+                return
+            chunk = sock.recv(65536)
+            if not chunk:
+                return
+            wait = 0.0
+
+    def _enqueue_linger(self, request: socket.socket) -> bool:
+        evicted: socket.socket | None = None
+        with self._linger_lock:
+            if self._linger_closing:
+                return False
+            if len(self._lingering) >= 64:
+                evicted, _ = self._lingering.popleft()
+            self._lingering.append((request, time.monotonic() + 0.2))
+            if self._linger_thread is None or not self._linger_thread.is_alive():
+                thread = threading.Thread(
+                    target=self._run_linger_reaper,
+                    name="rasen-loopback-linger",
+                    daemon=True,
+                )
+                try:
+                    thread.start()
+                except RuntimeError:
+                    self._lingering.pop()
+                    return False
+                self._linger_thread = thread
+        if evicted is not None:
+            self.close_request(evicted)
+        return True
+
+    def _run_linger_reaper(self) -> None:
+        while True:
+            with self._linger_lock:
+                if self._linger_closing or not self._lingering:
+                    self._linger_thread = None
+                    return
+                now = time.monotonic()
+                expired: list[socket.socket] = []
+                while self._lingering and self._lingering[0][1] <= now:
+                    expired.append(self._lingering.popleft()[0])
+                batch = list(self._lingering)
+            for sock in expired:
+                self.close_request(sock)
+            if not batch:
+                continue
+            socks = [sock for sock, _ in batch]
+            try:
+                readable, _, _ = select.select(socks, [], [], 0.01)
+            except (OSError, ValueError):
+                readable = list(socks)
+            closed_socks: set[socket.socket] = set()
+            for sock in readable:
+                try:
+                    while True:
+                        ready, _, _ = select.select([sock], [], [], 0.0)
+                        if not ready:
+                            break
+                        if not sock.recv(65536):
+                            closed_socks.add(sock)
+                            break
+                except (OSError, ValueError):
+                    closed_socks.add(sock)
+            if closed_socks:
+                with self._linger_lock:
+                    self._lingering = deque(
+                        item for item in self._lingering if item[0] not in closed_socks
+                    )
+                for sock in closed_socks:
+                    self.close_request(sock)
 
     def process_request(self, request: socket.socket, client_address: Any) -> None:
         if not self._request_slots.acquire(blocking=False):
+            handed_off = False
             try:
-                if isinstance(request, socket.socket):
-                    ready, _, _ = select.select([request], [], [], 0.01)
-                    if ready:
-                        request.setblocking(False)
-                        try:
-                            request.recv(65536)
-                        except BlockingIOError:
-                            pass
+                is_sock = isinstance(request, socket.socket)
                 request.settimeout(0.05)
+                if is_sock:
+                    self._drain_pending_bytes(request, initial_wait=0.0)
                 body = b'{"ok":false,"error":"busy"}'
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
                     b"Connection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
                     + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
                 )
+                if is_sock:
+                    try:
+                        request.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    handed_off = self._enqueue_linger(request)
             except OSError:
                 return
             finally:
-                self.shutdown_request(request)
+                if not handed_off:
+                    self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
@@ -618,6 +702,24 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         bound_host, bound_port = self.server_address[:2]
         self.server_name = str(bound_host)
         self.server_port = int(bound_port)
+
+    def server_close(self) -> None:
+        with self._linger_lock:
+            self._linger_closing = True
+            linger_thread = self._linger_thread
+        if (
+            linger_thread is not None
+            and linger_thread.is_alive()
+            and linger_thread is not threading.current_thread()
+        ):
+            linger_thread.join(timeout=1.0)
+        with self._linger_lock:
+            remaining = list(self._lingering)
+            self._lingering.clear()
+            self._linger_thread = None
+        for sock, _ in remaining:
+            self.close_request(sock)
+        super().server_close()
 
 
 class RasenLoopbackServer:
