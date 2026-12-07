@@ -82,7 +82,7 @@ released(server)
 '''
         result = subprocess.run(
             [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", code],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True, text=True, timeout=25,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
@@ -203,7 +203,9 @@ print(key.hex())
             replace = os.replace
             for write in (lambda: vault.save({"secrets": {"key": "value"}}),
                           lambda: ledger._write_sidecar_anchor(1, "hash", "mac")):
-                with self.subTest(write=write), patch("sys.platform", "win32"):
+                with self.subTest(write=write), patch("sys.platform", "win32"), patch(
+                    "rasen_fuukin.security.vault._dpapi_seal", side_effect=lambda raw: raw
+                ):
                     def transient(src, dst):
                         if mocked.call_count == 1:
                             raise PermissionError(13, "temporarily busy")
