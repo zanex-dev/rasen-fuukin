@@ -1,4 +1,4 @@
-<h1 align="center">Rasen-Fuukin (螺旋风琴)</h1>
+<h1 align="center">Rasen-Fuukin (螺旋风琴) · v0.7.0</h1>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml/badge.svg" /></a>
