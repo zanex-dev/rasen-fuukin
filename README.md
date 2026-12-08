@@ -1,10 +1,6 @@
 <h1 align="center">Rasen-Fuukin (螺旋风琴)</h1>
 
 <p align="center">
-  <strong>Zero-Dependency Prospective Intention &amp; Attention-Economics Microkernel in Pure Python 3.15+ Stdlib (<code>v0.7.0</code>) — Pinned Intention Cylinder, Read-Only Fuzetsu Sandbox, Multiplicative Break-Seal VoI Gate, 100% Locked L0 Prefix Whisper Reservoir, and 7-Decimal Anti-ProactivityTax Ledger.</strong>
-</p>
-
-<p align="center">
   <a href="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="pyproject.toml"><img alt="Version 0.7.0" src="https://img.shields.io/badge/Version-0.7.0-38bdf8?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48?style=flat-square" /></a>
@@ -17,7 +13,23 @@
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol Spec</a> (<a href="PROTOCOL_ZH.md">中文协议</a>) · <a href="AGENTS.md">Architecture &amp; Agent Map</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+**Rasen-Fuukin (螺旋风琴)** lets your AI assistant **remember the conditions and follow-ups you mention** — staying completely quiet in the background and gently reminding you only when the moment is right and you aren't deep in focus, **without spam popups or burning tokens on constant polling**.
+
+- **Condition-Aware Reminders, Not Dumb Alarms**: Say *"remind me to check the config once tests turn green"* and it won't disappear when you switch chat windows; if you already finished it yourself, it cancels itself so stale alerts never nag you.
+- **Reads the Room & Protects Your Focus**: When you're in deep focus, it holds back instead of interrupting — tucking the reminder away to mention naturally next time that topic comes up, without busting your prompt cache or wasting flagship model tokens.
+- **Zero Dependencies & Strictly Read-Only Background Checks**: Runs purely on Python's built-in standard library with no external services required; background checks never edit your files or run risky commands behind your back.
+- **Quick Start**: Jump straight to [60-Second Quick Start](#quick-start) below to install locally and plug it into Antigravity, Claude Code, or Cursor.
+
+> **⚠️ Early Prototype & Usage Boundaries**:
+> 1. **Generation-1 Prototype (`v0.7.0`)**: Condition tracking, quiet background checks, and low-interruption reminders all work end-to-end, but this is still an **early first-generation prototype** — expect substantial iteration and refactoring from real daily workloads.
+> 2. **Best Fit & Multi-Window Noise Limit**: Built for an asynchronous personal-assistant cadence, **not for giant, dump-everything long-context workflows**. In particular, it **cannot yet solve the heavy process noise when multiple chat and execution windows run in parallel inside the same workspace** — today's interruption timing judgment and history deduplication can only reduce popups downstream, not wash away multi-window noise at the source. Upstream filtering is reserved for a separate future **V2 Filter / Denoiser** module.
+> 3. For the exact technical boundaries and reserved extension slots, see Section 2 of [`PROTOCOL.md`](PROTOCOL.md).
+
+> 💡 **Reading Tip**: Everything above the divider is written in plain language so you can quickly see what this does and how to try it. Below the divider are deeper architecture, protocol, and security details. If any term or mechanism feels unfamiliar, just ask your AI assistant to explain it in plain English. If you are an **AI coding agent or system integrator**, jump straight to [AGENTS.md](AGENTS.md) and [PROTOCOL.md](PROTOCOL.md).
+
 ---
+
+> **Technical Profile (`v0.7.0`)**: Zero-Dependency Prospective Intention & Attention-Economics Microkernel in Pure Python 3.15+ Stdlib — Pinned Intention Cylinder, Read-Only Fuzetsu Sandbox, Multiplicative Break-Seal VoI Gate, 100% Locked L0 Prefix Whisper Reservoir, and 7-Decimal Anti-ProactivityTax Ledger.
 
 ## 🔒 Zero-Trust Security Self-Verification (Audit in 3 Seconds)
 
@@ -73,7 +85,9 @@ Named after the **Rasen-Fuukin** (**螺旋风琴**, *Spiral Organ*) — the mech
    - Evaluating whether a pin is due, whether a file/git/loopback state changed, or whether a whisper matches your current topic runs **100% deterministically on zero-token local logic** (`FTS5` Unicode/CJK-Bigram lexical matching + stdlib `Personalized PageRank` co-occurrence diffusion + bilingual synonym projection + `RRF`).
    - An LLM (`TorchPicker`) is invoked **only** if you opt into natural-language turn compilation via `SecretVault` (`flash_endpoint`) or an external `compiler_runner` plugin — and even then under a `SHA-256` byte-locked `L0` prompt (`PICKER_L0_SHA256`).
 2. **Clean Extension Slots Over Premature Bloat**:
-   - Rather than hardcoding heavy embeddings or platform-specific notifiers into the base package, `RasenKernel` exposes four strict provider slots (`matcher`, `stager`, `compiler_runner`, `card_bridge`) plus `entry_points("rasen_fuukin.plugins")`. Treat `v0.5.x` as our active Generation-1 prospective microkernel — lean, auditable, and built to evolve from real daily telemetry.
+   - Rather than hardcoding heavy embeddings or platform-specific notifiers into the base package, `RasenKernel` exposes four strict provider slots (`matcher`, `stager`, `compiler_runner`, `card_bridge`) plus `entry_points("rasen_fuukin.plugins")`. Treat `v0.7.0` as our active Generation-1 prospective microkernel — lean, auditable, and built to evolve from real daily telemetry.
+3. **Multi-Window Concurrency Noise Boundary (V2 `Filter / Denoiser` Slot)**:
+   - Generation 1 is designed around asynchronous personal-assistant cadence. Under **multi-window parallel execution inside the same workspace**, interleaved intermediate states and rapid turn streams produce heavy upstream trigger noise; downstream VoI gating and MGR deduplication can throttle interruptions, but cannot eliminate noise at the source. Upstream filtering is therefore reserved in [`PROTOCOL.md`](PROTOCOL.md) for a decoupled **V2 `Filter / Denoiser`** stage rather than hardcoded into the kernel.
 
 ---
 
@@ -154,6 +168,8 @@ $$\text{NetVOI} = V_{\text{briefing}} \cdot S_{\text{eff}} - C_{\text{interrupt}
 | **`self_cancel`** | Probe or turn confirms goal completion / `cancel_cues` match | Transitions intention to `self_cancelled`, logs avoided-interruption ROI credit, and prevents zombie reminders |
 
 ---
+
+<a id="quick-start"></a>
 
 ## 🚀 60-Second Quick Start
 

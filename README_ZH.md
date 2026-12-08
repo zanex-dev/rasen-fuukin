@@ -1,10 +1,6 @@
 <h1 align="center">Rasen-Fuukin (螺旋风琴)</h1>
 
 <p align="center">
-  <strong>纯 Python 3.15+ 零依赖前瞻意图调度与注意力经济学微内核（<code>v0.7.0</code>）—— 螺旋音筒触发栓、封绝只读预演沙箱、乘法显著性破封 VoI 闸门、100% 锁定 L0 前缀耳语蓄水池与 7 位小数反主动税算力账本。</strong>
-</p>
-
-<p align="center">
   <a href="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/rasen-fuukin/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="pyproject.toml"><img alt="Version 0.7.0" src="https://img.shields.io/badge/Version-0.7.0-38bdf8?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48?style=flat-square" /></a>
@@ -17,7 +13,23 @@
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL_ZH.md">协议与集成规范</a> (<a href="PROTOCOL.md">Protocol EN</a>) · <a href="AGENTS.md">架构与模块导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
 </p>
 
+**Rasen-Fuukin（螺旋风琴）** 让你的 AI 助手**记住你随口交代的待办和条件**——平时安安静静守在后台，只在真正满足条件、而且合适的时候轻声提醒你，**不刷屏、不打断专注，也不靠定时轮询白烧 Token**。
+
+- **记条件，不只是定死闹钟**：你说“等测试变绿提醒我核对配置”，换了聊天窗口也不会忘；如果你自己提前做完了，它会自动核销，不会冒出过时的僵尸提醒。
+- **会看时机、不打断心流**：你正在深度专注时它不会硬弹窗，而是先把提醒悄悄存起来，等你下次聊到相关话题时顺嘴提一句，同时不破坏对话缓存、不多烧旗舰模型费用。
+- **零外部依赖、后台只读更放心**：纯 Python 自带标准库运行，默认不连外网、不强制调大模型，后台检查文件或状态时严格只读，绝不会背着你偷改文件或乱跑命令。
+- **快速上手**：直接跳到下方 [60 秒快速上手](#quick-start) 装起来试用，一键接入 Antigravity、Claude Code、Cursor 等 AI 编程工具。
+
+> **⚠️ 初代原型说明与使用边界**：
+> 1. **初代原型机（Gen-1 · `v0.7.0`）**：目前条件记录、后台巡检与低打扰提醒全链路已经跑通，但它仍是**第一代实验性原型**，后续会结合真实日常使用反馈**大刀阔斧地迭代重构**，并非最终定型版。
+> 2. **适用节奏与多窗并发边界**：它定位为异步个人助手的日常节奏，**不适合超长上下文大水漫灌式的工作流**；更重要的是，目前**解决不了同一工作区同时开多个窗口并并行跑执行窗导致的超高过程噪声问题**——现有的“打扰时机判断”和“历史去重”只能在下游少弹窗，没法在源头洗掉多窗并发产生的大量杂音。上游降噪同样留给后续独立的**前置降噪过滤器（V2 Filter）**模块处理。
+> 3. 技术边界与预留插槽定义见 [协议与集成规范（`PROTOCOL_ZH.md`）](PROTOCOL_ZH.md) 第 2 节。
+
+> 💡 **阅读提示**：分割线以上尽量用大白话讲清它能干嘛、怎么上手；分割线以下是偏深入的原理、架构与安全细节。如果看到任何没看懂的术语或机制，直接把本页或协议文件发给你的 AI 助手，让它用白话给你讲清楚就行。如果你是来接入、审计或二次开发的 **AI 编程助手 / 架构师**，请直接阅读 [AGENTS.md](AGENTS.md) 与 [PROTOCOL_ZH.md](PROTOCOL_ZH.md)。
+
 ---
+
+> **技术定位（`v0.7.0`）**：纯 Python 3.15+ 零依赖前瞻意图调度与注意力经济学微内核 —— 螺旋音筒触发栓、封绝只读预演沙箱、乘法显著性破封 VoI 闸门、100% 锁定 L0 前缀耳语蓄水池与 7 位小数反主动税算力账本。
 
 ## 🔒 零信任安全自证（3 秒源码验毒）
 
@@ -75,7 +87,9 @@ grep -rnE "HTTPConnection|urlopen|subprocess|socket|0\.0\.0\.0|shell=True" ./ras
    - 判断触发栓是否到期、探针状态是否发生增量变化、以及潜意识耳语是否命中当前聊天话题，默认**完全不调大模型、也不用任何稠密向量黑盒**——纯靠确定性的全 Unicode / CJK 双字 `FTS5` 索引 + 15 行标准库 `Personalized PageRank` 共现图扩散 + 中英口语同义别名投影 + `RRF` 融合完成。
    - 仅当你需要从自由口语中自动提炼复杂意图，并在本地保险箱配置了 `flash_endpoint`（或挂载外部 `compiler_runner` 插件）时，「拾火者」`TorchPicker` 才会在 `SHA-256` 锁死前缀（`PICKER_L0_SHA256`）下执行受控单轮编译。
 2. **克制留槽，拒绝过度包装**：
-   - 微内核严格通过 `matcher`、`stager`、`compiler_runner`、`card_bridge` 四大标准插槽与 `entry_points("rasen_fuukin.plugins")` 向外扩展。当前 `v0.5.x` 是将这套注意力经济学与前瞻调度跑通的第一代实战微内核底座，所有阈值与探针均面向真实日常研发负载持续演进。
+   - 微内核严格通过 `matcher`、`stager`、`compiler_runner`、`card_bridge` 四大标准插槽与 `entry_points("rasen_fuukin.plugins")` 向外扩展。当前 `v0.7.0` 是将这套注意力经济学与前瞻调度跑通的第一代实战微内核底座，所有阈值与探针均面向真实日常研发负载持续演进。
+3. **多窗并发高噪声边界（预留 V2 独立 `Filter / Denoiser`）**：
+   - 初代面向异步个人助手节奏设计。在**同一工作区多窗口并行开执行窗**的高并发场景下，大量交错的中间状态与对话流会带来很高的上游触发噪声——现阶段仅靠下游 VoI 耳语门控与 MGR 去重只能节流打扰，无法从源头根治。因此上游降噪不硬塞入微内核，已按 [`PROTOCOL_ZH.md`](PROTOCOL_ZH.md) 预留为后续独立的 **V2 `Filter / Denoiser`** 扩展位。
 
 ---
 
@@ -156,6 +170,8 @@ $$\text{NetVOI} = V_{\text{briefing}} \cdot S_{\text{eff}} - C_{\text{interrupt}
 | **`self_cancel`**（自消核销） | 探针或新对话确认目标已完成 / 命中 `cancel_cues` | 自动流转至 `self_cancelled` 并记入免打扰收益，根绝过时僵尸提醒 |
 
 ---
+
+<a id="quick-start"></a>
 
 ## 🚀 60 秒快速上手
 
