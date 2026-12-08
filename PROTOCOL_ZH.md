@@ -1,13 +1,15 @@
 # Rasen-Fuukin（螺旋风琴）协议与集成规范（`v0.7.0`）
 
-[English](PROTOCOL.md) · **简体中文** · [中文自述](README_ZH.md) · [架构与模块导览](AGENTS.md) · [更新日志](CHANGELOG_ZH.md)
+<p align="center">
+  <a href="PROTOCOL.md">English</a> · <strong>简体中文</strong> · <a href="README_ZH.md">中文自述</a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a> · <a href="LICENSE">许可证</a>
+</p>
+
+> **契约基线**：`rasen-fuukin` **`v0.7.0`**（`ENGINE_VERSION = "0.7.0"`） · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/rasen-fuukin`](https://github.com/zanex-dev/rasen-fuukin) · **运行环境**：Python `>=3.15`（`dependencies = []`，Windows 下可选原生 `ctypes`） · **CLI**：`rasen`（`rasen_fuukin.cli:main`）
+> **双许可边界**：本仓公开协议规范文档（`*PROTOCOL*.md`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。除上述白名单及自带声明的第三方材料外，其余全部文件均受 **`PolyForm-Noncommercial-1.0.0`** 非商业源码可见许可（[`LICENSE`](LICENSE)）约束；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。
+> **MIT 署名**：Copyright (c) 2026 zanex-dev。再分发时须保留版权与许可声明。
 
 | 字段 | 契约基线（源码实证） |
 |---|---|
-| **包名与版本** | `rasen-fuukin` `v0.7.0`（`ENGINE_VERSION = "0.7.0"`） |
-| **运行基线与依赖** | `requires-python = ">=3.15"`，`dependencies = []`（100% Python 标准库；Windows 下可选原生 `ctypes`） |
-| **开源许可** | `PolyForm-Noncommercial-1.0.0` |
-| **CLI 入口** | `rasen = "rasen_fuukin.cli:main"` |
 | **环境变量开关** | `RASEN_FUUKIN_HOME`（默认 `~/.rasen_fuukin`）、`RASEN_FUUKIN_DISABLE_PLUGINS`（`1`/`true`/`yes`/`on`）、`RASEN_FUUKIN_DISABLED_PLUGINS`（按 `[,;\s]+` 分隔）、`RASEN_FUUKIN_EPOCH_VAULT_DIR`（默认 `<HOME>/epoch_vault`） |
 
 本文档定义 **`rasen-fuukin` `v0.7.0`** 的公开职责边界、适用边界与长尾限制、不可变数据/事件契约、微内核与宿主桥接挂载点、二代 `Filter / Denoiser` 预留插槽，以及可直接运行的最小拼装范例。

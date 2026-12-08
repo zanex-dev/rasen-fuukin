@@ -1,13 +1,15 @@
 # Rasen-Fuukin (螺旋风琴) Protocol & Integration Specification (`v0.7.0`)
 
-**English** · [简体中文](PROTOCOL_ZH.md) · [README](README.md) · [Architecture Map](AGENTS.md) · [Changelog](CHANGELOG.md)
+<p align="center">
+  <strong>English</strong> · <a href="PROTOCOL_ZH.md">简体中文</a> · <a href="README.md">README</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="LICENSE">License</a>
+</p>
+
+> **Contract Baseline**: `rasen-fuukin` **`v0.7.0`** (`ENGINE_VERSION = "0.7.0"`) · **Author**: [`zanex-dev`](https://github.com/zanex-dev) · **Repo**: [`zanex-dev/rasen-fuukin`](https://github.com/zanex-dev/rasen-fuukin) · **Runtime**: Python `>=3.15` (`dependencies = []`, optional Win32 `ctypes`) · **CLI**: `rasen` (`rasen_fuukin.cli:main`)
+> **License Boundary**: Public protocol specifications (`*PROTOCOL*.md`) are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing this specification, its templates, or substantial portions thereof. Except for this whitelist and third-party materials with their own notices, all other files remain under the **`PolyForm-Noncommercial-1.0.0`** Noncommercial Source-Available license ([`LICENSE`](LICENSE)); uses outside its Permitted Purpose require prior written authorization from zanex-dev.
+> **MIT Notice**: Copyright (c) 2026 zanex-dev. Retain the copyright and permission notice when redistributing.
 
 | Field | Contract Value (Source-Verified) |
 |---|---|
-| **Package & Version** | `rasen-fuukin` `v0.7.0` (`ENGINE_VERSION = "0.7.0"`) |
-| **Runtime & Dependencies** | `requires-python = ">=3.15"`, `dependencies = []` (100% Python stdlib; optional Win32 `ctypes` on Windows) |
-| **License** | `PolyForm-Noncommercial-1.0.0` |
-| **CLI Entry Point** | `rasen = "rasen_fuukin.cli:main"` |
 | **Environment Switches** | `RASEN_FUUKIN_HOME` (default `~/.rasen_fuukin`), `RASEN_FUUKIN_DISABLE_PLUGINS` (`1`/`true`/`yes`/`on`), `RASEN_FUUKIN_DISABLED_PLUGINS` (split by `[,;\s]+`), `RASEN_FUUKIN_EPOCH_VAULT_DIR` (default `<HOME>/epoch_vault`) |
 
 This specification defines the public architecture boundary, operational envelope, immutable data/event contracts, plugin/bridge mount points, Gen-2 `Filter / Denoiser` extension slots, and minimal runnable integration recipes for **`rasen-fuukin` `v0.7.0`**.

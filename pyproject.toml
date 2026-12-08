@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,10 +8,17 @@ version = "0.7.0"
 description = "Rasen-Fuukin — Zero-dependency prospective intention, trigger-pin, and whisper-gate microkernel"
 readme = "README.md"
 requires-python = ">=3.15"
-license = { file = "LICENSE" }
-authors = [{ name = "zanex" }]
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
+authors = [{ name = "zanex-dev" }]
 dependencies = []
 classifiers = ["Programming Language :: Python :: 3", "Programming Language :: Python :: 3.15"]
+
+[project.urls]
+Homepage = "https://github.com/zanex-dev/rasen-fuukin"
+Repository = "https://github.com/zanex-dev/rasen-fuukin"
+Author = "https://github.com/zanex-dev"
+Issues = "https://github.com/zanex-dev/rasen-fuukin/issues"
 
 [project.scripts]
 rasen = "rasen_fuukin.cli:main"

@@ -298,11 +298,15 @@ with RasenEngine(home="./.rasen_home", max_daily_budget=5) as engine:
 
 ---
 
-## 📜 开源协议与商业授权
+## 许可证
 
-本项目采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（[官方协议原文](https://polyformproject.org/licenses/noncommercial/1.0.0)）发布：
+除 MIT 白名单及自带声明的第三方材料外，全仓其余文件适用 [PolyForm Noncommercial License 1.0.0](LICENSE)（`PolyForm-Noncommercial-1.0.0`，非商业源码可见许可）。非商业用途按其条款开放；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。
 
 - **非商业用途免费**：个人学习、独立开发者工作流、学术研究、教育机构、公共科研组织与非营利公益组织可免费使用与二次开发。
-- **商业用途须事先书面授权**：任何商业部署、企业内部生产使用、付费产品集成或商业 SaaS 托管，均须事先获得作者书面授权。
+- **商业授权范围**：上述授权要求仅适用于 PolyForm NC 覆盖材料中超出 Permitted Purpose 的使用，MIT 豁免材料除外。
 
-> Copyright (c) 2026 zanex — Commercial use requires prior written authorization from the author.
+公开协议规范（`*PROTOCOL*.md`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。Copyright (c) 2026 zanex-dev。
+
+`Required Notice: Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev) | Source: https://github.com/zanex-dev/rasen-fuukin. Licensed under PolyForm Noncommercial License 1.0.0. For PolyForm Noncommercial License 1.0.0 materials only, uses outside its Permitted Purpose require prior written authorization from zanex-dev. MIT materials in Dual-License Scope are excluded.`
+
+**外部贡献**：欢迎通过 Issue 交流与反馈；在未事先签署允许 `zanex-dev` 进行商业双许可的书面贡献者授权协议前，本仓库暂不合并外部代码 PR，也不直接采纳通过 Issue、Discussion 或其他渠道提交的外部可版权代码/文档补丁（无书面协议时仅可基于事实性问题反馈独立实现）。
